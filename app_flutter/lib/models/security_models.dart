@@ -344,6 +344,7 @@ class SecurityEventModel {
     this.cameraName,
     this.detectedLabel,
     this.actorTrackIds = const [],
+    this.snapshotUrl,
   });
 
   factory SecurityEventModel.fromJson(Map<String, dynamic> json) =>
@@ -361,6 +362,7 @@ class SecurityEventModel {
         actorTrackIds: (json['actor_track_ids'] as List<dynamic>? ?? const [])
             .map((value) => (value as num).toInt())
             .toList(),
+        snapshotUrl: json['snapshot_url'] as String?,
         status: json['status'] as String,
         createdAt: json['created_at'] as String,
       );
@@ -376,6 +378,7 @@ class SecurityEventModel {
   final double confidence;
   final String? detectedLabel;
   final List<int> actorTrackIds;
+  final String? snapshotUrl;
   final String status;
   final String createdAt;
 }

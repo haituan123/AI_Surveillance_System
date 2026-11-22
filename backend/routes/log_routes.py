@@ -1,7 +1,9 @@
 import sqlite3
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import FileResponse
 
+from backend.app.config import SNAPSHOTS_DIR, resolve_storage_path
 from backend.app.database import db_session
 from backend.app.models import DetectionStatus
 from backend.app.schemas import DetectionLogView, SecurityEventView
@@ -49,6 +51,30 @@ def list_security_events(
     service: LogService = Depends(get_log_service),
 ):
     return service.list_security_events(event_type=event_type, limit=limit)
+
+
+@router.get("/security-events/{event_id}/snapshot")
+def get_security_event_snapshot(
+    event_id: int,
+    service: LogService = Depends(get_log_service),
+):
+    event = service.connection.execute(
+        "SELECT snapshot_path FROM security_events WHERE id = ?",
+        (event_id,),
+    ).fetchone()
+    if event is None or not event["snapshot_path"]:
+        raise HTTPException(status_code=404, detail="Snapshot not found")
+
+    path = resolve_storage_path(event["snapshot_path"])
+    if not path.is_relative_to(SNAPSHOTS_DIR.resolve()):
+        raise HTTPException(status_code=404, detail="Snapshot not found")
+    if not path.exists() or not path.is_file():
+        raise HTTPException(status_code=404, detail="Snapshot file not found on disk")
+    return FileResponse(
+        path,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.delete("/all", response_model=DeleteLogsResponse)

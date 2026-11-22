@@ -12,6 +12,7 @@ import '../widgets/app_page.dart';
 import '../widgets/empty_panel.dart';
 import '../widgets/header_block.dart';
 import '../widgets/localized_text.dart';
+import '../widgets/snapshot_evidence.dart';
 
 class LogsScreen extends StatefulWidget {
   const LogsScreen({super.key, this.service});
@@ -29,6 +30,7 @@ enum SecurityRecordFilter {
   fireSmoke,
   shooting,
   robberyTheft,
+  restrictedArea,
 }
 
 extension SecurityRecordFilterDetails on SecurityRecordFilter {
@@ -39,6 +41,7 @@ extension SecurityRecordFilterDetails on SecurityRecordFilter {
     SecurityRecordFilter.fireSmoke => 'Fire / smoke',
     SecurityRecordFilter.shooting => 'Weapon / shooting',
     SecurityRecordFilter.robberyTheft => 'Robbery / theft',
+    SecurityRecordFilter.restrictedArea => 'Restricted area',
   };
 
   IconData get icon => switch (this) {
@@ -48,6 +51,7 @@ extension SecurityRecordFilterDetails on SecurityRecordFilter {
     SecurityRecordFilter.fireSmoke => Icons.local_fire_department_outlined,
     SecurityRecordFilter.shooting => Icons.gps_fixed,
     SecurityRecordFilter.robberyTheft => Icons.front_hand_outlined,
+    SecurityRecordFilter.restrictedArea => Icons.fence_outlined,
   };
 
   Color get accentColor => switch (this) {
@@ -57,6 +61,7 @@ extension SecurityRecordFilterDetails on SecurityRecordFilter {
     SecurityRecordFilter.fireSmoke => Colors.deepOrange,
     SecurityRecordFilter.shooting => Colors.deepPurple,
     SecurityRecordFilter.robberyTheft => Colors.brown,
+    SecurityRecordFilter.restrictedArea => AppColors.warning,
   };
 
   bool matchesLog(
@@ -78,7 +83,6 @@ extension SecurityRecordFilterDetails on SecurityRecordFilter {
       SecurityRecordFilter.unknownPerson =>
         (linkedLog != null && linkedLog.status != 'known') ||
             type == 'unknown_person' ||
-            type == 'restricted_area' ||
             type == 'loitering' ||
             message.contains('unknown person'),
       SecurityRecordFilter.fighting =>
@@ -113,6 +117,14 @@ extension SecurityRecordFilterDetails on SecurityRecordFilter {
             message.contains('stolen') ||
             message.contains('cướp') ||
             message.contains('trộm'),
+      SecurityRecordFilter.restrictedArea =>
+        type == 'restricted_area' ||
+            type == 'restricted_zone_entry' ||
+            type == 'zone_intrusion' ||
+            message.contains('restricted area') ||
+            message.contains('restricted zone') ||
+            message.contains('khu vực hạn chế') ||
+            message.contains('vùng cấm'),
     };
   }
 
@@ -142,6 +154,10 @@ extension SecurityRecordFilterDetails on SecurityRecordFilter {
         type == 'theft' ||
             type == 'possible_theft' ||
             type.startsWith('robbery'),
+      SecurityRecordFilter.restrictedArea =>
+        type == 'restricted_area' ||
+            type == 'restricted_zone_entry' ||
+            type == 'zone_intrusion',
     };
   }
 }
@@ -159,6 +175,7 @@ class _LogsScreenState extends State<LogsScreen> {
   bool _deletingLogs = false;
   bool _deletingAlerts = false;
   bool _refreshInFlight = false;
+  int _mutationRevision = 0;
   int _refreshFailures = 0;
   String? _error;
 
@@ -228,6 +245,7 @@ class _LogsScreenState extends State<LogsScreen> {
   Future<void> _refresh({bool background = false}) async {
     if (_refreshInFlight) return;
     _refreshInFlight = true;
+    final revision = _mutationRevision;
     if (!background) {
       setState(() {
         _loading = true;
@@ -241,6 +259,7 @@ class _LogsScreenState extends State<LogsScreen> {
         _service.listSecurityEvents(),
       ]);
       if (!mounted) return;
+      if (revision != _mutationRevision) return;
       setState(() {
         _logs = values[0] as List<DetectionLogModel>;
         _alerts = values[1] as List<AlertModel>;
@@ -435,7 +454,11 @@ class _LogsScreenState extends State<LogsScreen> {
     try {
       await _service.deleteAllLogs();
       if (!mounted) return;
-      setState(() => _selectedLogIds = const {});
+      setState(() {
+        _mutationRevision += 1;
+        _logs = const [];
+        _selectedLogIds = const {};
+      });
       await _refresh();
       if (!mounted) return;
       showAppSnackBar(
@@ -465,7 +488,11 @@ class _LogsScreenState extends State<LogsScreen> {
     try {
       await _service.deleteAllAlerts();
       if (!mounted) return;
-      setState(() => _selectedAlertIds = const {});
+      setState(() {
+        _mutationRevision += 1;
+        _alerts = const [];
+        _selectedAlertIds = const {};
+      });
       await _refresh();
       if (!mounted) return;
       showAppSnackBar(
@@ -1092,19 +1119,21 @@ class _UnifiedRecordsFeed extends StatelessWidget {
             spacing: AppSpacing.sm,
             runSpacing: AppSpacing.sm,
             children: [
-              OutlinedButton.icon(
+              _DestructiveActionButton(
                 onPressed: totalLogCount == 0 || deletingLogs
                     ? null
                     : onDeleteAllLogs,
-                icon: const Icon(Icons.delete_sweep_outlined),
-                label: Text('Delete all logs'),
+                icon: Icons.delete_sweep_outlined,
+                label: 'Delete all logs',
+                deleting: deletingLogs,
               ),
-              OutlinedButton.icon(
+              _DestructiveActionButton(
                 onPressed: totalAlertCount == 0 || deletingAlerts
                     ? null
                     : onDeleteAllAlerts,
-                icon: const Icon(Icons.notifications_off_outlined),
-                label: Text('Delete all alerts'),
+                icon: Icons.notifications_off_outlined,
+                label: 'Delete all alerts',
+                deleting: deletingAlerts,
               ),
             ],
           ),
@@ -1160,6 +1189,42 @@ class _UnifiedRecordsFeed extends StatelessWidget {
     onSelected: (selected) => onToggleAlertSelection(alert, selected),
     onToggleRead: () => onToggleAlertRead(alert),
   );
+}
+
+class _DestructiveActionButton extends StatelessWidget {
+  const _DestructiveActionButton({
+    required this.onPressed,
+    required this.icon,
+    required this.label,
+    required this.deleting,
+  });
+
+  final VoidCallback? onPressed;
+  final IconData icon;
+  final String label;
+  final bool deleting;
+
+  @override
+  Widget build(BuildContext context) {
+    return OutlinedButton.icon(
+      style: OutlinedButton.styleFrom(
+        foregroundColor: AppColors.danger,
+        side: BorderSide(
+          color: onPressed == null
+              ? AppColors.borderStrong
+              : AppColors.danger.withAlpha(150),
+        ),
+      ),
+      onPressed: onPressed,
+      icon: deleting
+          ? const SizedBox.square(
+              dimension: 16,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            )
+          : Icon(icon),
+      label: Text(label),
+    );
+  }
 }
 
 class _SecurityEventRow extends StatelessWidget {
@@ -1226,6 +1291,12 @@ class _SecurityEventRow extends StatelessWidget {
       title: '$_title • Confidence $confidence',
       subtitle: '${event.sourceName}$object • $range',
       timestamp: formatBackendTimestamp(event.createdAt),
+      evidence: event.snapshotUrl == null
+          ? null
+          : SnapshotEvidenceThumbnail(
+              key: ValueKey('security-event-snapshot-${event.id}'),
+              snapshotUrl: event.snapshotUrl,
+            ),
       onTap: null,
     );
   }
@@ -1398,6 +1469,12 @@ class _AlertRow extends StatelessWidget {
       title: '${alert.categoryTitle}: $title',
       subtitle: '${alert.cameraName} • ${alert.message}',
       timestamp: formatBackendTimestamp(alert.createdAt),
+      evidence: alert.snapshotUrl == null
+          ? null
+          : SnapshotEvidenceThumbnail(
+              key: ValueKey('alert-snapshot-${alert.id}'),
+              snapshotUrl: alert.snapshotUrl,
+            ),
       trailing: TextButton(
         onPressed: onToggleRead,
         child: Text(alert.isRead ? 'Mark unread' : 'Mark read'),
@@ -1418,6 +1495,7 @@ class _SelectableRecordCard extends StatelessWidget {
     required this.onTap,
     required this.recordType,
     required this.recordTypeColor,
+    this.evidence,
     this.trailing,
   });
 
@@ -1430,6 +1508,7 @@ class _SelectableRecordCard extends StatelessWidget {
   final VoidCallback? onTap;
   final String recordType;
   final Color recordTypeColor;
+  final Widget? evidence;
   final Widget? trailing;
 
   @override
@@ -1469,6 +1548,10 @@ class _SelectableRecordCard extends StatelessWidget {
                     const SizedBox(width: AppSpacing.sm),
                     SizedBox(width: 32, child: Center(child: icon)),
                     const SizedBox(width: AppSpacing.md),
+                    if (evidence != null) ...[
+                      evidence!,
+                      const SizedBox(width: AppSpacing.md),
+                    ],
                     Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,

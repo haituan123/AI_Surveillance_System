@@ -45,6 +45,9 @@ class QAVideoCleanupError(RuntimeError):
 class QAService:
     """Service handling multi-lingual Video Surveillance Question Answering with Gemini reasoning."""
 
+    _CONVERSATION_TITLE_MAX_LENGTH = 200
+    _AI_CONVERSATION_TITLE_MAX_LENGTH = 80
+
     def __init__(
         self,
         connection: sqlite3.Connection,
@@ -93,6 +96,35 @@ class QAService:
         self.connection.commit()
         conv_id = int(cursor.lastrowid)
         return self.get_conversation(conv_id)
+
+    @classmethod
+    def _title_from_first_question(cls, question: str) -> str:
+        title = " ".join(question.split())
+        if not title:
+            return "Phiên hỏi đáp an ninh"
+        if len(title) <= cls._CONVERSATION_TITLE_MAX_LENGTH:
+            return title
+        return title[: cls._CONVERSATION_TITLE_MAX_LENGTH - 1].rstrip() + "…"
+
+    @classmethod
+    def _title_from_ai_summary(
+        cls,
+        qa_result: dict[str, Any],
+        question: str,
+    ) -> str:
+        raw_title = qa_result.get("conversation_title")
+        if not isinstance(raw_title, str):
+            return cls._title_from_first_question(question)
+
+        title = " ".join(raw_title.strip().strip("\"'").split())
+        if not title:
+            return cls._title_from_first_question(question)
+        if len(title) <= cls._AI_CONVERSATION_TITLE_MAX_LENGTH:
+            return title
+        return (
+            title[: cls._AI_CONVERSATION_TITLE_MAX_LENGTH - 1].rstrip()
+            + "…"
+        )
 
     def list_conversations(self) -> list[QAConversation]:
         rows = self.connection.execute(
@@ -235,7 +267,7 @@ class QAService:
         """Answer a scoped surveillance question and persist validated evidence."""
         conv_id = request.conversation_id
         if not conv_id:
-            conv = self.create_conversation(title=request.question[:40] + ("..." if len(request.question) > 40 else ""))
+            conv = self.create_conversation()
             conv_id = conv.id
 
         # 1. Trích xuất ngữ cảnh video/camera từ Database
@@ -273,6 +305,19 @@ class QAService:
         # Reasoning stays outside the lifecycle lock. Only final persistence is
         # serialized with deletion, and all inserts commit or roll back together.
         with self.index_manager.lifecycle_lock, self.connection:
+            first_message = self.connection.execute(
+                "SELECT 1 FROM qa_messages WHERE conversation_id = ? LIMIT 1",
+                (conv_id,),
+            ).fetchone()
+            if first_message is None:
+                self.connection.execute(
+                    "UPDATE qa_conversations SET title = ? WHERE id = ?",
+                    (
+                        self._title_from_ai_summary(qa_result, request.question),
+                        conv_id,
+                    ),
+                )
+
             # 3. Lưu vào Database
             cursor = self.connection.execute(
                 """
@@ -532,6 +577,12 @@ class QAService:
             params.append(session_or_video_id)
 
         where_clause = f"WHERE {' AND '.join(query_parts)}" if query_parts else ""
+        context_order = (
+            "DESC"
+            if session_or_video_id
+            and session_or_video_id.startswith("live_session_")
+            else "ASC"
+        )
 
         # Lấy frames & entities
         entity_sql = f"""
@@ -547,7 +598,7 @@ class QAService:
             LEFT JOIN detected_entities de ON vf.id = de.frame_id
             LEFT JOIN people p ON de.member_id = p.id
             {where_clause}
-            ORDER BY vf.timestamp_seconds ASC
+            ORDER BY vf.timestamp_seconds {context_order}
             LIMIT 100
         """
         entities = self.connection.execute(entity_sql, params).fetchall()
@@ -562,7 +613,7 @@ class QAService:
             FROM danger_threats dt
             JOIN video_frames vf ON dt.frame_id = vf.id
             {where_clause}
-            ORDER BY vf.timestamp_seconds ASC
+            ORDER BY vf.timestamp_seconds {context_order}
             LIMIT 50
         """
         threats = self.connection.execute(threat_sql, params).fetchall()
@@ -590,7 +641,7 @@ class QAService:
                    se.status
             FROM security_events se
             {event_where}
-            ORDER BY se.start_timestamp ASC
+            ORDER BY se.start_timestamp {context_order}
             LIMIT 50
             """,
             event_params,
@@ -602,6 +653,14 @@ class QAService:
         if camera_id is not None:
             alert_conditions.append("a.camera_id = ?")
             alert_params.append(camera_id)
+        if session_or_video_id and session_or_video_id.startswith("live_session_"):
+            try:
+                live_session_id = int(session_or_video_id.removeprefix("live_session_"))
+            except ValueError:
+                live_session_id = None
+            if live_session_id is not None:
+                alert_conditions.append("a.session_id = ?")
+                alert_params.append(live_session_id)
         # Uploaded Video Q&A events are represented by security_events and
         # danger_threats. Live alerts have no uploaded-video source key.
         if session_or_video_id is not None and camera_id is None:
@@ -659,17 +718,19 @@ SURVEILLANCE DATABASE CONTEXT:
 USER QUESTION (Vietnamese): "{user_question}"
 
 TASKS:
-1. Translate the user query into precise English ("translated_query_en").
-2. Determine question category ("question_type"): one of ["identity", "attribute", "threat", "temporal", "count", "object_reasoning", "general"].
-3. Perform step-by-step reasoning in English ("reasoning_en") based strictly on the provided CCTV evidence.
-4. Synthesize the final answer in natural, polite {answer_language} ("response_vi").
-5. Extract exact timestamps (in seconds), bounding boxes, snapshot paths, and explanations for evidence ("evidences").
-6. For clothing questions, distinguish clothing_top_color (áo) from clothing_bottom_color (quần).
-7. Only claim that a person wears or carries an accessory when that label appears in the person's accessories_json. Include the person's snapshot, timestamp, bounding box, and the accessory confidence.
-8. Prefer security_events over frame-level threats. Treat each security event as one deduplicated incident and use its start_timestamp and end_timestamp.
+1. Create a concise 3-7 word conversation title in natural {answer_language} ("conversation_title"). Summarize the topic rather than copying the question. Do not use quotation marks or ending punctuation.
+2. Translate the user query into precise English ("translated_query_en").
+3. Determine question category ("question_type"): one of ["identity", "attribute", "threat", "temporal", "count", "object_reasoning", "general"].
+4. Perform step-by-step reasoning in English ("reasoning_en") based strictly on the provided CCTV evidence.
+5. Synthesize the final answer in natural, polite {answer_language} ("response_vi").
+6. Extract exact timestamps (in seconds), bounding boxes, snapshot paths, and explanations for evidence ("evidences").
+7. For clothing questions, distinguish clothing_top_color (áo) from clothing_bottom_color (quần).
+8. Only claim that a person wears or carries an accessory when that label appears in the person's accessories_json. Include the person's snapshot, timestamp, bounding box, and the accessory confidence.
+9. Prefer security_events over frame-level threats. Treat each security event as one deduplicated incident and use its start_timestamp and end_timestamp.
 
 OUTPUT FORMAT: You MUST return ONLY a valid JSON object with NO markdown ticks, following this exact schema:
 {{
+  "conversation_title": "string",
   "translated_query_en": "string",
   "question_type": "identity" | "attribute" | "threat" | "temporal" | "count" | "object_reasoning" | "general",
   "reasoning_en": "string",

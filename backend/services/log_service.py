@@ -82,6 +82,7 @@ class LogService:
                    c.name AS camera_name, se.event_type,
                    se.start_timestamp, se.end_timestamp, se.confidence,
                    se.object_labels_json, se.actor_track_ids_json,
+                   se.snapshot_path,
                    se.status, se.created_at
             FROM security_events se
             LEFT JOIN qa_uploaded_videos qv
@@ -106,6 +107,12 @@ class LogService:
                 track_ids = []
             item["detected_label"] = labels[0] if labels else None
             item["actor_track_ids"] = [int(value) for value in track_ids]
+            snapshot_path = item.pop("snapshot_path")
+            item["snapshot_url"] = (
+                f"/logs/security-events/{item['id']}/snapshot"
+                if snapshot_path
+                else None
+            )
             events.append(item)
         return events
 

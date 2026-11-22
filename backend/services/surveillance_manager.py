@@ -12,6 +12,7 @@ from backend.ai.analysis_engine import annotate_frame
 from backend.ai.contracts import FrameAnalysis
 from backend.app.config import (
     CAMERA_READ_FAILURE_LIMIT,
+    LIVE_QA_ANALYSIS_FPS,
     SURVEILLANCE_STOP_TIMEOUT_SECONDS,
 )
 from backend.app.database import get_connection
@@ -22,6 +23,7 @@ from backend.services.gallery_service import (
     build_analysis_runtime,
 )
 from backend.services.live_event_service import LiveEventRecorder
+from backend.services.frame_indexer_service import FrameIndexerService
 from backend.services.zone_service import RestrictedZone, ZoneService
 
 
@@ -88,6 +90,9 @@ class LiveSurveillanceManager:
             ],
             LiveEventRecorder,
         ] | None = None,
+        frame_indexer_factory: Callable[[sqlite3.Connection], FrameIndexerService]
+        | None = None,
+        live_qa_analysis_fps: float = LIVE_QA_ANALYSIS_FPS,
         read_failure_limit: int = CAMERA_READ_FAILURE_LIMIT,
         stop_timeout_seconds: float = SURVEILLANCE_STOP_TIMEOUT_SECONDS,
     ) -> None:
@@ -99,6 +104,10 @@ class LiveSurveillanceManager:
         self.event_recorder_factory = (
             event_recorder_factory or self._build_event_recorder
         )
+        self.frame_indexer_factory = frame_indexer_factory or (
+            lambda connection: FrameIndexerService(connection)
+        )
+        self.live_qa_analysis_fps = max(0.0, float(live_qa_analysis_fps))
         self.read_failure_limit = read_failure_limit
         self.stop_timeout_seconds = stop_timeout_seconds
 
@@ -268,6 +277,7 @@ class LiveSurveillanceManager:
         connection = self.connection_factory()
         capture = None
         runtime = None
+        frame_indexer = None
         restricted_zones: list[RestrictedZone] = []
         started = time.perf_counter()
         error_message = None
@@ -285,6 +295,16 @@ class LiveSurveillanceManager:
                 camera_id,
                 restricted_zones,
             )
+            if self.live_qa_analysis_fps > 0:
+                try:
+                    frame_indexer = self.frame_indexer_factory(connection)
+                except Exception:
+                    logger.exception(
+                        "Could not initialize live Q&A indexing; surveillance will continue"
+                    )
+            live_source_id = f"live_session_{session_id}"
+            next_qa_index_at = 0.0
+            qa_index_failed = False
             capture = open_camera_capture(
                 resolve_camera_source(source),
                 capture_factory=self.capture_factory,
@@ -338,6 +358,38 @@ class LiveSurveillanceManager:
                 encoded_bytes = buffer.tobytes()
                 event_recorder.process(analysis, encoded_bytes)
 
+                if (
+                    frame_indexer is not None
+                    and not qa_index_failed
+                    and elapsed >= next_qa_index_at
+                ):
+                    try:
+                        person_tracker = getattr(runtime.engine, "person_tracker", None)
+                        raw_detections = []
+                        if person_tracker is not None and hasattr(
+                            person_tracker,
+                            "detect_objects",
+                        ):
+                            raw_detections = person_tracker.detect_objects(
+                                frame,
+                                confidence=0.15,
+                            )
+                        frame_indexer.index_frame(
+                            frame,
+                            camera_id=camera_id,
+                            session_or_video_id=live_source_id,
+                            timestamp_seconds=elapsed,
+                            frame_number=frame_index,
+                            analysis=analysis,
+                            raw_object_detections=raw_detections,
+                        )
+                        next_qa_index_at = elapsed + 1.0 / self.live_qa_analysis_fps
+                    except Exception:
+                        qa_index_failed = True
+                        logger.exception(
+                            "Live Q&A indexing failed; surveillance will continue"
+                        )
+
                 frame_index += 1
                 current_elapsed = max(time.perf_counter() - started, 1e-9)
                 with self._lock:
@@ -367,6 +419,12 @@ class LiveSurveillanceManager:
                     if error_message is None:
                         final_state = LiveSurveillanceState.FAILED
                         error_message = f"Analysis cleanup failed: {exc}"
+            if frame_indexer is not None:
+                try:
+                    frame_indexer.flush(f"live_session_{session_id}")
+                    frame_indexer.reset()
+                except Exception:
+                    logger.exception("Live Q&A index cleanup failed")
 
             elapsed = max(time.perf_counter() - started, 1e-9)
             with self._lock:

@@ -161,10 +161,19 @@ class LogAlertApiTestCase(unittest.TestCase):
             INSERT INTO security_events (
                 session_or_video_id, event_type, start_timestamp,
                 end_timestamp, confidence, actor_track_ids_json,
-                object_labels_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                object_labels_json, snapshot_path
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            ("qa-fight", "fighting", 2.5, 4.0, 0.87, "[3, 8]", '["person"]'),
+            (
+                "qa-fight",
+                "fighting",
+                2.5,
+                4.0,
+                0.87,
+                "[3, 8]",
+                '["person"]',
+                str(self.snapshot_path),
+            ),
         )
         self.connection.commit()
 
@@ -177,6 +186,15 @@ class LogAlertApiTestCase(unittest.TestCase):
         self.assertEqual(event["detected_label"], "person")
         self.assertEqual(event["actor_track_ids"], [3, 8])
         self.assertAlmostEqual(event["confidence"], 0.87)
+        self.assertEqual(
+            event["snapshot_url"],
+            f"/logs/security-events/{event['id']}/snapshot",
+        )
+
+        with patch("backend.routes.log_routes.SNAPSHOTS_DIR", self.snapshots_dir):
+            snapshot = self.client.get(event["snapshot_url"])
+        self.assertEqual(snapshot.status_code, 200)
+        self.assertEqual(snapshot.content, self.snapshot_path.read_bytes())
 
     def test_alert_listing_detail_latest_and_read_update(self):
         alerts = self.client.get("/alerts?is_read=false")

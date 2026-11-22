@@ -80,6 +80,35 @@ void main() {
       ),
       isTrue,
     );
+    expect(
+      SecurityRecordFilter.restrictedArea.matchesAlert(
+        alert('restricted_area', 'Person detected in restricted area Lobby'),
+      ),
+      isTrue,
+    );
+  });
+
+  test('restricted-area alerts have a distinct filter', () {
+    final restrictedAlert = alert(
+      'restricted_area',
+      'Person detected in restricted area Lobby',
+    );
+
+    expect(
+      SecurityRecordFilter.restrictedArea.matchesAlert(restrictedAlert),
+      isTrue,
+    );
+    expect(
+      SecurityRecordFilter.unknownPerson.matchesAlert(restrictedAlert),
+      isFalse,
+    );
+    expect(
+      SecurityRecordFilter.restrictedArea.matchesLog(
+        unknownLog,
+        linkedAlerts: [restrictedAlert],
+      ),
+      isTrue,
+    );
   });
 
   test('linked threat alerts make their detection logs filterable', () {
@@ -119,6 +148,12 @@ void main() {
     );
     expect(
       SecurityRecordFilter.robberyTheft.matchesEvent(event('theft')),
+      isTrue,
+    );
+    expect(
+      SecurityRecordFilter.restrictedArea.matchesEvent(
+        event('restricted_area'),
+      ),
       isTrue,
     );
   });

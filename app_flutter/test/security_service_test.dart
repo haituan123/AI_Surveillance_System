@@ -279,6 +279,7 @@ void main() {
         '"event_type":"fighting","start_timestamp":2.5,'
         '"end_timestamp":4.0,"confidence":0.87,'
         '"detected_label":"person","actor_track_ids":[3,8],'
+        '"snapshot_url":"/logs/security-events/21/snapshot",'
         '"status":"open","created_at":"2026-11-18T08:00:00Z"}]',
         200,
       ),
@@ -294,6 +295,10 @@ void main() {
     expect(events.single.eventType, 'fighting');
     expect(events.single.actorTrackIds, [3, 8]);
     expect(events.single.confidence, 0.87);
+    expect(
+      events.single.snapshotUrl,
+      '/logs/security-events/21/snapshot',
+    );
   });
 
   test('delete helpers call persistent delete endpoints', () async {

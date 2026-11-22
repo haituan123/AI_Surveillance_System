@@ -157,6 +157,10 @@ VIDEO_QA_ANALYSIS_FPS = _float_setting(
     "VIDEO_QA_ANALYSIS_FPS",
     8.0,
 )
+LIVE_QA_ANALYSIS_FPS = _float_setting(
+    "LIVE_QA_ANALYSIS_FPS",
+    2.0,
+)
 ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
 
 RUNTIME_DIRECTORIES = (

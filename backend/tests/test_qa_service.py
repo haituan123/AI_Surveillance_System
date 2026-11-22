@@ -130,6 +130,10 @@ class GeminiReasoningTestCase(unittest.TestCase):
         self.assertEqual(headers["x-goog-api-key"], "test-key")
         self.assertNotIn("test-key", request.full_url)
         self.assertEqual(urlopen.call_args.kwargs["timeout"], 47)
+        request_payload = json.loads(request.data.decode("utf-8"))
+        prompt = request_payload["contents"][0]["parts"][0]["text"]
+        self.assertIn('"conversation_title"', prompt)
+        self.assertIn("concise 3-7 word conversation title", prompt)
 
     def test_gemini_timeout_uses_local_fallback(self):
         fallback = {"response_vi": "fallback", "evidences": []}
@@ -299,6 +303,115 @@ class QAServiceTestCase(unittest.TestCase):
         convs = self.service.list_conversations()
         self.assertEqual(len(convs), 1)
         self.assertEqual(convs[0].id, conv.id)
+
+    def test_ai_summary_becomes_conversation_title_once(self):
+        conv = self.service.create_conversation("Hỏi đáp mới (22:33)")
+        first_question = "Có ai đã đi vào khu vực hạn chế không?"
+
+        with patch.object(
+            self.service,
+            "_reason_with_gemini",
+            return_value={
+                "conversation_title": "Kiểm tra người vào vùng cấm",
+                "response_vi": "Không phát hiện sự việc.",
+                "evidences": [],
+            },
+        ):
+            self.service.ask(
+                QAAskRequest(question=first_question, conversation_id=conv.id)
+            )
+        self.assertEqual(
+            self.service.get_conversation(conv.id).title,
+            "Kiểm tra người vào vùng cấm",
+        )
+
+        self.service.ask(
+            QAAskRequest(
+                question="Họ đã ở đó trong bao lâu?",
+                conversation_id=conv.id,
+            )
+        )
+        renamed = self.service.get_conversation(conv.id)
+        self.assertEqual(renamed.title, "Kiểm tra người vào vùng cấm")
+        self.assertEqual(renamed.message_count, 2)
+
+    def test_ai_summary_title_is_normalized_and_bounded(self):
+        summary = f"  'Người lạ trong khu vực hạn chế {'x' * 100}'  "
+        with patch.object(
+            self.service,
+            "_reason_with_gemini",
+            return_value={
+                "conversation_title": summary,
+                "response_vi": "Không phát hiện sự việc.",
+                "evidences": [],
+            },
+        ):
+            message = self.service.ask(
+                QAAskRequest(question="Có ai trong khu vực hạn chế không?")
+            )
+
+        title = self.service.get_conversation(message.conversation_id).title
+        self.assertEqual(len(title), 80)
+        self.assertTrue(title.startswith("Người lạ trong khu vực hạn chế"))
+        self.assertTrue(title.endswith("…"))
+
+    def test_first_prompt_title_is_normalized_and_bounded(self):
+        question = f"  Ai   đang   ở   sảnh?  {'x' * 240}  "
+
+        message = self.service.ask(QAAskRequest(question=question))
+        title = self.service.get_conversation(message.conversation_id).title
+
+        self.assertEqual(len(title), 200)
+        self.assertEqual(title[:18], "Ai đang ở sảnh? xx")
+        self.assertTrue(title.endswith("…"))
+
+    def test_live_context_is_limited_to_current_session_and_newest_frames(self):
+        old_session = self.connection.execute(
+            "INSERT INTO surveillance_sessions (camera_id, status) VALUES (?, 'stopped')",
+            (self.camera_id,),
+        )
+        current_session = self.connection.execute(
+            "INSERT INTO surveillance_sessions (camera_id, status) VALUES (?, 'running')",
+            (self.camera_id,),
+        )
+        live_source = f"live_session_{current_session.lastrowid}"
+        for timestamp in (1.0, 3.0, 2.0):
+            self.connection.execute(
+                """
+                INSERT INTO video_frames (
+                    camera_id, session_or_video_id, timestamp_seconds,
+                    frame_number, frame_path
+                ) VALUES (?, ?, ?, ?, '')
+                """,
+                (self.camera_id, live_source, timestamp, int(timestamp * 10)),
+            )
+        for session_id, message in (
+            (old_session.lastrowid, "Old session alert"),
+            (current_session.lastrowid, "Current session alert"),
+        ):
+            self.connection.execute(
+                """
+                INSERT INTO alerts (
+                    session_id, camera_id, alert_type, message
+                ) VALUES (?, ?, 'unknown_person', ?)
+                """,
+                (session_id, self.camera_id, message),
+            )
+        self.connection.commit()
+
+        context = self.service._gather_surveillance_context(
+            camera_id=self.camera_id,
+            session_or_video_id=live_source,
+        )
+
+        self.assertEqual(
+            [row["timestamp_seconds"] for row in context["entities"]],
+            [3.0, 2.0, 1.0],
+        )
+        self.assertEqual(
+            [row["message"] for row in context["alerts"]],
+            ["Current session alert"],
+        )
 
     def test_ask_object_taking_question_generates_evidence(self):
         req = QAAskRequest(question="Có ai lấy chiếc balo trên bàn không?")

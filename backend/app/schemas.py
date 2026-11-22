@@ -217,6 +217,7 @@ class SecurityEventView(BaseModel):
     confidence: float
     detected_label: str | None = None
     actor_track_ids: list[int] = Field(default_factory=list)
+    snapshot_url: str | None = None
     status: str
     created_at: str
 
