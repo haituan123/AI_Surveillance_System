@@ -8,6 +8,7 @@ import 'package:media_kit_video/media_kit_video.dart';
 import '../core/app_localization.dart';
 import '../core/app_settings.dart';
 import '../core/api_config.dart';
+import '../core/timestamp_formatter.dart';
 import '../models/qa_models.dart';
 import '../services/qa_service.dart';
 import '../theme/app_tokens.dart';
@@ -1183,6 +1184,11 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
                   itemBuilder: (context, index) {
                     final conv = _conversations[index];
                     final isSelected = conv.id == _selectedConversation?.id;
+                    final createdDate = formatBackendTimestamp(
+                      conv.createdAt,
+                      style: TimestampDisplayStyle.dayMonthYear,
+                      fallback: context.tr('Unknown date'),
+                    );
                     return Container(
                       color: isSelected
                           ? AppColors.tealSoft
@@ -1217,11 +1223,33 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
                                 : AppColors.text,
                           ),
                         ),
-                        subtitle: Text(
-                          '${conv.messageCount} tin nhắn',
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: AppColors.textSubtle,
+                        subtitle: Padding(
+                          padding: const EdgeInsets.only(top: 4),
+                          child: Wrap(
+                            spacing: 6,
+                            runSpacing: 2,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              Icon(
+                                Icons.calendar_today_outlined,
+                                size: 12,
+                                color: AppColors.textSubtle,
+                              ),
+                              Text(
+                                createdDate,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: AppColors.textSubtle,
+                                ),
+                              ),
+                              Text(
+                                '• ${conv.messageCount} tin nhắn',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: AppColors.textSubtle,
+                                ),
+                              ),
+                            ],
                           ),
                         ),
                         trailing: IconButton(

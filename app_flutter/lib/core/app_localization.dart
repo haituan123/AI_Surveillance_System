@@ -371,6 +371,7 @@ class AppTranslator {
     'Lịch sử phiên hỏi đáp': 'Conversation history',
     'Làm mới': 'Refresh',
     'Chưa có phiên hỏi đáp nào': 'No conversations yet',
+    'Không rõ ngày': 'Unknown date',
     'Xóa phiên này': 'Delete this conversation',
     'Bắt đầu đặt câu hỏi về dữ liệu camera giám sát':
         'Start asking questions about surveillance footage',

@@ -1,4 +1,4 @@
-enum TimestampDisplayStyle { dateTime, dateOnly }
+enum TimestampDisplayStyle { dateTime, dateOnly, dayMonthYear }
 
 String formatBackendTimestamp(
   String? value, {
@@ -15,6 +15,7 @@ String formatBackendTimestamp(
   return switch (style) {
     TimestampDisplayStyle.dateTime => _formatDateTime(local),
     TimestampDisplayStyle.dateOnly => _formatDateOnly(local),
+    TimestampDisplayStyle.dayMonthYear => _formatDayMonthYear(local),
   };
 }
 
@@ -28,6 +29,12 @@ String _formatDateOnly(DateTime value) {
   return '${value.year.toString().padLeft(4, '0')}-'
       '${value.month.toString().padLeft(2, '0')}-'
       '${value.day.toString().padLeft(2, '0')}';
+}
+
+String _formatDayMonthYear(DateTime value) {
+  return '${value.day.toString().padLeft(2, '0')}/'
+      '${value.month.toString().padLeft(2, '0')}/'
+      '${value.year.toString().padLeft(4, '0')}';
 }
 
 String _monthName(int month) {
