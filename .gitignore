@@ -26,6 +26,8 @@ env/
 .idea/
 .vscode/
 
+*.log
+backend/*.log
 # Build and caches
 Backend2/
 build/

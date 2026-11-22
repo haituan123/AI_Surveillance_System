@@ -4,8 +4,8 @@ import sqlite3
 from pathlib import Path
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile, status
+from fastapi.responses import FileResponse, StreamingResponse
 
 from backend.app.config import (
     ALLOWED_VIDEO_EXTENSIONS,
@@ -204,12 +204,13 @@ def get_video_status(
 
 @router.get(
     "/videos/{video_id}/content",
-    summary="Stream the source file for an uploaded Q&A video",
+    summary="Stream the source file for an uploaded Q&A video with HTTP Range support",
 )
 def get_video_content(
     video_id: str,
+    request: Request,
     service: QAService = Depends(get_qa_service),
-) -> FileResponse:
+):
     try:
         path, filename = service.get_uploaded_video_content(video_id)
     except ValueError as exc:
@@ -218,12 +219,75 @@ def get_video_content(
             detail=str(exc),
         ) from exc
 
-    media_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
-    return FileResponse(
-        path,
-        media_type=media_type,
-        headers={"Cache-Control": "private, no-store"},
-    )
+    file_size = path.stat().st_size
+    media_type = mimetypes.guess_type(filename)[0] or "video/mp4"
+
+    range_header = request.headers.get("range")
+    if not range_header:
+        def iter_full(chunk_size=128 * 1024):
+            with open(path, "rb") as f:
+                while chunk := f.read(chunk_size):
+                    yield chunk
+
+        headers = {
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(file_size),
+            "Content-Type": media_type,
+            "Cache-Control": "public, max-age=3600",
+        }
+        return StreamingResponse(iter_full(), status_code=status.HTTP_200_OK, headers=headers)
+
+    # Parse HTTP Range header: bytes=start-end
+    try:
+        range_str = range_header.replace("bytes=", "").strip()
+        parts = range_str.split("-")
+        if len(parts) != 2:
+            raise ValueError()
+
+        if parts[0] == "":
+            suffix = int(parts[1])
+            start = max(0, file_size - suffix)
+            end = file_size - 1
+        elif parts[1] == "":
+            start = int(parts[0])
+            end = file_size - 1
+        else:
+            start = int(parts[0])
+            end = int(parts[1])
+
+        if start < 0 or start >= file_size or end >= file_size or start > end:
+            raise ValueError()
+    except (ValueError, TypeError):
+        return Response(
+            status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE,
+            headers={
+                "Content-Range": f"bytes */{file_size}",
+                "Accept-Ranges": "bytes",
+            },
+        )
+
+    content_length = (end - start) + 1
+
+    def iter_range(chunk_size=128 * 1024):
+        with open(path, "rb") as f:
+            f.seek(start)
+            remaining = content_length
+            while remaining > 0:
+                read_bytes = min(chunk_size, remaining)
+                data = f.read(read_bytes)
+                if not data:
+                    break
+                remaining -= len(data)
+                yield data
+
+    headers = {
+        "Content-Range": f"bytes {start}-{end}/{file_size}",
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(content_length),
+        "Content-Type": media_type,
+        "Cache-Control": "public, max-age=3600",
+    }
+    return StreamingResponse(iter_range(), status_code=status.HTTP_206_PARTIAL_CONTENT, headers=headers)
 
 
 @router.delete(

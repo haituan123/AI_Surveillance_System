@@ -961,7 +961,10 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
       _showVideoRail = true;
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _videoKey(source.videoId).currentState?.seekTo(
+      final railState = _videoKey('rail_${source.videoId}').currentState;
+      final gridState = _videoKey('grid_${source.videoId}').currentState;
+      final fallbackState = _videoKey(source.videoId).currentState;
+      (railState ?? gridState ?? fallbackState)?.seekTo(
         Duration(milliseconds: (evidence.startTimestamp * 1000).round()),
       );
     });
@@ -1154,7 +1157,7 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
 
         Widget playerCard(QAUploadedVideoModel video) {
           return _QAVideoPlayerCard(
-            key: _videoKey(video.videoId),
+            key: _videoKey('grid_${video.videoId}'),
             video: video,
             displayName: _videoDisplayName(video),
             contentUrl: _qaService.videoContentUrl(video.videoId),
@@ -1354,7 +1357,7 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
                                 return SizedBox(
                                   height: 200,
                                   child: _QAVideoPlayerCard(
-                                    key: _videoKey(video.videoId),
+                                    key: _videoKey('rail_${video.videoId}'),
                                     video: video,
                                     displayName: _videoDisplayName(video),
                                     contentUrl: _qaService.videoContentUrl(
@@ -2353,20 +2356,69 @@ class _QAVideoPlayerCardState extends State<_QAVideoPlayerCard> {
   late final VideoController _controller;
   bool _loading = true;
   String? _error;
+  bool _isPlaying = false;
+  Duration _position = Duration.zero;
+  Duration _duration = Duration.zero;
+  StreamSubscription? _playingSub;
+  StreamSubscription? _positionSub;
+  StreamSubscription? _durationSub;
+  StreamSubscription? _bufferingSub;
+  StreamSubscription? _errorSub;
 
   @override
   void initState() {
     super.initState();
     _player = Player();
     _controller = VideoController(_player);
+
+    _playingSub = _player.stream.playing.listen((playing) {
+      if (mounted) setState(() => _isPlaying = playing);
+    });
+    _positionSub = _player.stream.position.listen((pos) {
+      if (mounted) setState(() => _position = pos);
+    });
+    _durationSub = _player.stream.duration.listen((dur) {
+      if (mounted) {
+        setState(() {
+          _duration = dur;
+          if (_loading && dur > Duration.zero) _loading = false;
+        });
+      }
+    });
+    _bufferingSub = _player.stream.buffering.listen((buffering) {
+      if (mounted && !buffering && _loading) {
+        setState(() => _loading = false);
+      }
+    });
+    _errorSub = _player.stream.error.listen((err) {
+      if (mounted && err.isNotEmpty) {
+        setState(() {
+          _loading = false;
+          _error = 'Lỗi phát video: $err';
+        });
+      }
+    });
+
     _openVideo();
   }
 
+  @override
+  void didUpdateWidget(covariant _QAVideoPlayerCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.contentUrl != widget.contentUrl) {
+      _openVideo();
+    }
+  }
+
   Future<void> _openVideo() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
     try {
       await _player.open(Media(widget.contentUrl), play: false);
       if (mounted) setState(() => _loading = false);
-    } catch (_) {
+    } catch (e) {
       if (mounted) {
         setState(() {
           _loading = false;
@@ -2381,8 +2433,19 @@ class _QAVideoPlayerCardState extends State<_QAVideoPlayerCard> {
     await _player.play();
   }
 
+  String _formatDuration(Duration d) {
+    final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
+    final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
+    return '$m:$s';
+  }
+
   @override
   void dispose() {
+    _playingSub?.cancel();
+    _positionSub?.cancel();
+    _durationSub?.cancel();
+    _bufferingSub?.cancel();
+    _errorSub?.cancel();
     _player.dispose();
     super.dispose();
   }
@@ -2482,6 +2545,121 @@ class _QAVideoPlayerCardState extends State<_QAVideoPlayerCard> {
                               color: Colors.white70,
                               fontSize: 11,
                             ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  if (!_loading && _error == null)
+                    Positioned.fill(
+                      child: Material(
+                        color: Colors.transparent,
+                        child: InkWell(
+                          onTap: () => _player.playOrPause(),
+                          child: Stack(
+                            children: [
+                              // Play/Pause center button when paused
+                              if (!_isPlaying)
+                                Center(
+                                  child: Container(
+                                    padding: const EdgeInsets.all(12),
+                                    decoration: BoxDecoration(
+                                      color: Colors.black54,
+                                      shape: BoxShape.circle,
+                                    ),
+                                    child: const Icon(
+                                      Icons.play_arrow_rounded,
+                                      size: 32,
+                                      color: Colors.white,
+                                    ),
+                                  ),
+                                ),
+                              // Bottom controls bar
+                              Positioned(
+                                left: 0,
+                                right: 0,
+                                bottom: 0,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 4,
+                                  ),
+                                  decoration: const BoxDecoration(
+                                    gradient: LinearGradient(
+                                      begin: Alignment.bottomCenter,
+                                      end: Alignment.topCenter,
+                                      colors: [
+                                        Colors.black87,
+                                        Colors.transparent,
+                                      ],
+                                    ),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      IconButton(
+                                        padding: EdgeInsets.zero,
+                                        constraints: const BoxConstraints(),
+                                        iconSize: 18,
+                                        color: Colors.white,
+                                        icon: Icon(
+                                          _isPlaying
+                                              ? Icons.pause_rounded
+                                              : Icons.play_arrow_rounded,
+                                        ),
+                                        onPressed: () => _player.playOrPause(),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Expanded(
+                                        child: _duration > Duration.zero
+                                            ? SliderTheme(
+                                                data: SliderThemeData(
+                                                  thumbShape:
+                                                      const RoundSliderThumbShape(
+                                                        enabledThumbRadius: 4,
+                                                      ),
+                                                  trackHeight: 2,
+                                                  activeTrackColor:
+                                                      AppColors.teal,
+                                                  inactiveTrackColor:
+                                                      Colors.white24,
+                                                  thumbColor: AppColors.teal,
+                                                  overlayShape:
+                                                      SliderComponentShape.noOverlay,
+                                                ),
+                                                child: Slider(
+                                                  value: _position.inMilliseconds
+                                                      .clamp(
+                                                        0,
+                                                        _duration
+                                                            .inMilliseconds,
+                                                      )
+                                                      .toDouble(),
+                                                  max: _duration.inMilliseconds
+                                                      .toDouble(),
+                                                  onChanged: (val) {
+                                                    _player.seek(
+                                                      Duration(
+                                                        milliseconds:
+                                                            val.round(),
+                                                      ),
+                                                    );
+                                                  },
+                                                ),
+                                              )
+                                            : const SizedBox.shrink(),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Text(
+                                        '${_formatDuration(_position)} / ${_formatDuration(_duration)}',
+                                        style: const TextStyle(
+                                          color: Colors.white70,
+                                          fontSize: 10,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
                         ),
                       ),
