@@ -1,9 +1,10 @@
-import 'dart:async';
+﻿import 'dart:async';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart' hide Text;
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
+import 'package:flutter/services.dart';
 
 import '../core/app_localization.dart';
 import '../core/app_settings.dart';
@@ -2433,6 +2434,22 @@ class _QAVideoPlayerCardState extends State<_QAVideoPlayerCard> {
     await _player.play();
   }
 
+  Future<void> _openFullscreen() async {
+    await Navigator.of(context, rootNavigator: true).push(
+      PageRouteBuilder<void>(
+        opaque: true,
+        transitionDuration: const Duration(milliseconds: 180),
+        pageBuilder: (_, __, ___) => _FullscreenVideoPage(
+          player: _player,
+          controller: _controller,
+          title: widget.displayName,
+        ),
+        transitionsBuilder: (_, animation, __, child) =>
+            FadeTransition(opacity: animation, child: child),
+      ),
+    );
+  }
+
   String _formatDuration(Duration d) {
     final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
     final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
@@ -2647,6 +2664,7 @@ class _QAVideoPlayerCardState extends State<_QAVideoPlayerCard> {
                                               )
                                             : const SizedBox.shrink(),
                                       ),
+
                                       const SizedBox(width: 6),
                                       Text(
                                         '${_formatDuration(_position)} / ${_formatDuration(_duration)}',
@@ -2654,6 +2672,18 @@ class _QAVideoPlayerCardState extends State<_QAVideoPlayerCard> {
                                           color: Colors.white70,
                                           fontSize: 10,
                                         ),
+                                      ),
+
+                                      const SizedBox(width: 6),
+                                      IconButton(
+                                        padding: EdgeInsets.zero,
+                                        constraints: const BoxConstraints(),
+                                        iconSize: 18,
+                                        color: Colors.white,
+                                        icon: const Icon(
+                                          Icons.fullscreen_rounded,
+                                        ),
+                                        onPressed: _openFullscreen,
                                       ),
                                     ],
                                   ),
@@ -2668,6 +2698,285 @@ class _QAVideoPlayerCardState extends State<_QAVideoPlayerCard> {
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+
+/// Màn hình xem video toàn màn hình (giống YouTube).
+class _FullscreenVideoPage extends StatefulWidget {
+  const _FullscreenVideoPage({
+    required this.player,
+    required this.controller,
+    required this.title,
+  });
+
+  final Player player;
+  final VideoController controller;
+  final String title;
+
+  @override
+  State<_FullscreenVideoPage> createState() => _FullscreenVideoPageState();
+}
+
+class _FullscreenVideoPageState extends State<_FullscreenVideoPage> {
+  bool _showControls = true;
+  Timer? _hideTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    SystemChrome.setPreferredOrientations(const [
+      DeviceOrientation.landscapeLeft,
+      DeviceOrientation.landscapeRight,
+    ]);
+    _scheduleHide();
+  }
+
+  @override
+  void dispose() {
+    _hideTimer?.cancel();
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    SystemChrome.setPreferredOrientations(DeviceOrientation.values);
+    super.dispose();
+  }
+
+  void _scheduleHide() {
+    _hideTimer?.cancel();
+    _hideTimer = Timer(const Duration(seconds: 3), () {
+      if (mounted && widget.player.state.playing) {
+        setState(() => _showControls = false);
+      }
+    });
+  }
+
+  void _toggleControls() {
+    setState(() => _showControls = !_showControls);
+    if (_showControls) _scheduleHide();
+  }
+
+  String _fmt(Duration d) {
+    final h = d.inHours;
+    final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
+    final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
+    return h > 0 ? '$h:$m:$s' : '$m:$s';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final player = widget.player;
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.escape): () =>
+            Navigator.of(context).pop(),
+        const SingleActivator(LogicalKeyboardKey.space): () =>
+            player.playOrPause(),
+      },
+      child: Focus(
+        autofocus: true,
+        child: Scaffold(
+          backgroundColor: Colors.black,
+          body: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: _toggleControls,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                Video(
+                  controller: widget.controller,
+                  fit: BoxFit.contain,
+                  controls: NoVideoControls,
+                ),
+                AnimatedOpacity(
+                  opacity: _showControls ? 1 : 0,
+                  duration: const Duration(milliseconds: 200),
+                  child: IgnorePointer(
+                    ignoring: !_showControls,
+                    child: Stack(
+                      children: [
+                        // Thanh trên: nút đóng + tên video
+                        Positioned(
+                          left: 0,
+                          right: 0,
+                          top: 0,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 8,
+                            ),
+                            decoration: const BoxDecoration(
+                              gradient: LinearGradient(
+                                begin: Alignment.topCenter,
+                                end: Alignment.bottomCenter,
+                                colors: [Colors.black87, Colors.transparent],
+                              ),
+                            ),
+                            child: SafeArea(
+                              bottom: false,
+                              child: Row(
+                                children: [
+                                  IconButton(
+                                    color: Colors.white,
+                                    tooltip: 'Đóng',
+                                    icon: const Icon(Icons.arrow_back_rounded),
+                                    onPressed: () =>
+                                        Navigator.of(context).pop(),
+                                  ),
+                                  Expanded(
+                                    child: Text(
+                                      widget.title,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 15,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                        // Nút play/pause ở giữa
+                        Center(
+                          child: StreamBuilder<bool>(
+                            stream: player.stream.playing,
+                            initialData: player.state.playing,
+                            builder: (context, snap) {
+                              final playing = snap.data ?? false;
+                              return IconButton(
+                                iconSize: 56,
+                                color: Colors.white,
+                                style: IconButton.styleFrom(
+                                  backgroundColor: Colors.black45,
+                                ),
+                                icon: Icon(
+                                  playing
+                                      ? Icons.pause_rounded
+                                      : Icons.play_arrow_rounded,
+                                ),
+                                onPressed: () {
+                                  player.playOrPause();
+                                  _scheduleHide();
+                                },
+                              );
+                            },
+                          ),
+                        ),
+                        // Thanh dưới: seek + thời gian + thu nhỏ
+                        Positioned(
+                          left: 0,
+                          right: 0,
+                          bottom: 0,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 8,
+                            ),
+                            decoration: const BoxDecoration(
+                              gradient: LinearGradient(
+                                begin: Alignment.bottomCenter,
+                                end: Alignment.topCenter,
+                                colors: [Colors.black87, Colors.transparent],
+                              ),
+                            ),
+                            child: SafeArea(
+                              top: false,
+                              child: StreamBuilder<Duration>(
+                                stream: player.stream.duration,
+                                initialData: player.state.duration,
+                                builder: (context, durSnap) {
+                                  final duration =
+                                      durSnap.data ?? Duration.zero;
+                                  return StreamBuilder<Duration>(
+                                    stream: player.stream.position,
+                                    initialData: player.state.position,
+                                    builder: (context, posSnap) {
+                                      final position =
+                                          posSnap.data ?? Duration.zero;
+                                      final maxMs = duration.inMilliseconds
+                                          .toDouble();
+                                      return Row(
+                                        children: [
+                                          Text(
+                                            _fmt(position),
+                                            style: const TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 12,
+                                            ),
+                                          ),
+                                          Expanded(
+                                            child: SliderTheme(
+                                              data: SliderThemeData(
+                                                trackHeight: 3,
+                                                thumbShape:
+                                                    const RoundSliderThumbShape(
+                                                      enabledThumbRadius: 6,
+                                                    ),
+                                                activeTrackColor:
+                                                    AppColors.teal,
+                                                inactiveTrackColor:
+                                                    Colors.white24,
+                                                thumbColor: AppColors.teal,
+                                                overlayShape: SliderComponentShape
+                                                    .noOverlay,
+                                              ),
+                                              child: Slider(
+                                                value: position.inMilliseconds
+                                                    .clamp(
+                                                      0,
+                                                      duration.inMilliseconds,
+                                                    )
+                                                    .toDouble(),
+                                                max: maxMs > 0 ? maxMs : 1,
+                                                onChanged: (v) {
+                                                  player.seek(
+                                                    Duration(
+                                                      milliseconds: v.round(),
+                                                    ),
+                                                  );
+                                                  _scheduleHide();
+                                                },
+                                              ),
+                                            ),
+                                          ),
+                                          Text(
+                                            _fmt(duration),
+                                            style: const TextStyle(
+                                              color: Colors.white70,
+                                              fontSize: 12,
+                                            ),
+                                          ),
+                                          const SizedBox(width: 8),
+                                          IconButton(
+                                            color: Colors.white,
+                                            icon: const Icon(
+                                              Icons.fullscreen_exit_rounded,
+                                            ),
+                                            onPressed: () =>
+                                                Navigator.of(context).pop(),
+                                          ),
+                                        ],
+                                      );
+                                    },
+                                  );
+                                },
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
         ),
       ),
     );
