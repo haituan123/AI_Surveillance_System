@@ -237,15 +237,15 @@ class QAVideoIndexManager:
                     raw_detections = []
                     if person_tracker is not None and hasattr(person_tracker, "detect_objects"):
                         try:
-                            # Weapons are often small in CCTV footage. Keep a low
-                            # proposal threshold; ThreatAndObjectDetector applies
+                            # Weapons and bags are often small in CCTV footage. Keep a low
+                            # proposal threshold (0.10); ThreatAndObjectDetector applies
                             # the final class-specific thresholds.
-                            raw_detections = person_tracker.detect_objects(frame, confidence=0.15)
+                            raw_detections = person_tracker.detect_objects(frame, confidence=0.10)
                         except Exception:
                             pass
                     elif yolo_model is not None:
                         try:
-                            yolo_res = yolo_model(frame, conf=0.15, verbose=False)
+                            yolo_res = yolo_model(frame, conf=0.10, verbose=False)
                             if yolo_res and len(yolo_res) > 0 and yolo_res[0].boxes is not None:
                                 for box in yolo_res[0].boxes:
                                     cls_id = int(box.cls.item())

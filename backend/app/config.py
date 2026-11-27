@@ -22,6 +22,7 @@ def _load_env_file() -> None:
 
 
 _load_env_file()
+os.environ.setdefault("YOLO_CONFIG_DIR", str(BASE_DIR.parent / "Ultralytics"))
 
 
 def _path_setting(name: str, default: Path) -> Path:

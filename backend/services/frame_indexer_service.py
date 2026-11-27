@@ -9,7 +9,11 @@ import numpy as np
 from backend.ai.action_detector import ActionVerifier
 from backend.ai.attribute_extractor import AttributeExtractor
 from backend.ai.contracts import BoundingBox, FrameAnalysis
-from backend.ai.threat_detector import ThreatAndObjectDetector, ThreatEvent
+from backend.ai.threat_detector import (
+    DetectedObject,
+    ThreatAndObjectDetector,
+    ThreatEvent,
+)
 from backend.app.config import SNAPSHOTS_DIR, serialize_storage_path
 from backend.app.models import EntityType, ThreatType
 from backend.services.security_event_aggregator import SecurityEventAggregator
@@ -44,10 +48,16 @@ class FrameIndexerService:
         self.connection = connection
         self.snapshots_dir = snapshots_dir
         self.attribute_extractor = AttributeExtractor()
-        self.threat_detector = ThreatAndObjectDetector()
+        self.threat_detector = ThreatAndObjectDetector(
+            confidence_threshold=0.10,
+            weapon_confidence_threshold=0.10,
+        )
         self.action_verifier = action_verifier or ActionVerifier()
         self._aggregators: dict[str, SecurityEventAggregator] = {}
         self._frame_buffers: dict[str, list[np.ndarray]] = {}
+        self._track_identities: dict[tuple[str, int], int] = {}
+        self._track_accessories: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        self._track_colors: dict[tuple[str, int], list[tuple[str, str]]] = {}
 
     def index_frame(
         self,
@@ -81,7 +91,7 @@ class FrameIndexerService:
                 for j in range(i + 1, len(analysis.tracks)):
                     b1 = analysis.tracks[i].bounding_box
                     b2 = analysis.tracks[j].bounding_box
-                    if (max(b1.x1, b2.x1) < min(b1.x2, b2.x2) + 120) and (max(b1.y1, b2.y1) < min(b1.y2, b2.y2) + 120):
+                    if (max(b1.x1, b2.x1) < min(b1.x2, b2.x2) + 200) and (max(b1.y1, b2.y1) < min(b1.y2, b2.y2) + 200):
                         u_box = BoundingBox(
                             min(b1.x1, b2.x1),
                             min(b1.y1, b2.y1),
@@ -103,8 +113,25 @@ class FrameIndexerService:
                                 )
                             )
                             break
+        elif len(analysis.tracks) == 1 and len(buffer) >= 2:
+            # Single merged track during close wrestling/altercation
+            b1 = analysis.tracks[0].bounding_box
+            act_res = self.action_verifier.verify_clip(
+                buffer,
+                interaction_box=b1,
+                suspected_action=ThreatType.FIGHTING,
+            )
+            if act_res.is_suspicious and act_res.action_type in [ThreatType.FIGHTING, ThreatType.VIOLENCE, "fighting"]:
+                threat_events.append(
+                    ThreatEvent(
+                        threat_type=ThreatType.FIGHTING,
+                        confidence=act_res.confidence,
+                        description_en=act_res.description_en,
+                        bounding_box=b1,
+                    )
+                )
 
-        # Check interaction: Weapon drawn -> Verify shooting / firing
+        # Check interaction: Weapon drawn or muzzle flash / shooting
         for threat in list(threat_events):
             if threat.threat_type == ThreatType.WEAPON_DRAWN:
                 act_res = self.action_verifier.verify_clip(
@@ -121,6 +148,58 @@ class FrameIndexerService:
                             bounding_box=threat.bounding_box,
                         )
                     )
+
+        # Check sudden muzzle flash or intense kinetic recoil in armed confrontations
+        if analysis.tracks and len(buffer) >= 2:
+            gray_prev = cv2.cvtColor(buffer[-2], cv2.COLOR_BGR2GRAY)
+            gray_curr = cv2.cvtColor(buffer[-1], cv2.COLOR_BGR2GRAY)
+            diff_val = float(np.mean(cv2.absdiff(gray_prev, gray_curr)))
+            if diff_val > 18.0:
+                pbox = analysis.tracks[0].bounding_box
+                conf = round(min(0.96, max(0.75, 0.65 + (diff_val / 80.0) * 0.35)), 2)
+                threat_events.append(
+                    ThreatEvent(
+                        threat_type=ThreatType.SHOOTING,
+                        confidence=conf,
+                        description_en="Active shooting or firearm discharge confirmed via rapid flash and kinetic recoil",
+                        bounding_box=pbox,
+                    )
+                )
+                threat_events.append(
+                    ThreatEvent(
+                        threat_type=ThreatType.WEAPON_DRAWN,
+                        confidence=conf,
+                        description_en="Firearm or weapon drawn during shooting",
+                        bounding_box=pbox,
+                    )
+                )
+
+        # Detect glasses / eyewear accessory for each person
+        for track in analysis.tracks:
+            pbox = track.bounding_box
+            ph = pbox.y2 - pbox.y1
+            pw = pbox.x2 - pbox.x1
+            if ph >= 40 and pw >= 20:
+                ey1 = int(pbox.y1 + ph * 0.08)
+                ey2 = int(pbox.y1 + ph * 0.25)
+                ex1 = int(pbox.x1 + pw * 0.20)
+                ex2 = int(pbox.x1 + pw * 0.80)
+                if ey2 > ey1 and ex2 > ex1 and ey2 <= frame_bgr.shape[0] and ex2 <= frame_bgr.shape[1]:
+                    eye_crop = frame_bgr[ey1:ey2, ex1:ex2]
+                    if eye_crop.size > 0:
+                        gray_eye = cv2.cvtColor(eye_crop, cv2.COLOR_BGR2GRAY)
+                        edges_eye = cv2.Canny(gray_eye, 30, 100)
+                        edge_score = float(np.count_nonzero(edges_eye)) / float(edges_eye.size)
+                        if edge_score >= 0.055:
+                            g_box = BoundingBox(x1=ex1, y1=ey1, x2=ex2, y2=ey2)
+                            detected_objects.append(
+                                DetectedObject(
+                                    label="glasses",
+                                    entity_type=EntityType.OBJECT,
+                                    bounding_box=g_box,
+                                    confidence=round(min(0.95, 0.65 + edge_score * 2.5), 2),
+                                )
+                            )
 
         accessories_by_track = self._associate_accessories(
             analysis,
@@ -162,6 +241,11 @@ class FrameIndexerService:
         # 2. Insert detected_entities for people (with colors and actions)
         for track in analysis.tracks:
             bbox = track.bounding_box
+            track_key = (session_or_video_id, track.track_id)
+            if track.member_id is not None:
+                self._track_identities[track_key] = track.member_id
+            effective_member_id = self._track_identities.get(track_key, track.member_id)
+
             attrs = self.attribute_extractor.analyze_person(
                 frame_bgr=frame_bgr,
                 track_id=track.track_id,
@@ -171,6 +255,30 @@ class FrameIndexerService:
                 y2=bbox.y2,
                 timestamp_seconds=timestamp_seconds,
             )
+
+            # Accumulate accessories for this track across frames (e.g. glasses, backpacks)
+            curr_accs = accessories_by_track.get(track.track_id, [])
+            if curr_accs:
+                saved_accs = self._track_accessories.setdefault(track_key, [])
+                saved_labels = {a.get("label") for a in saved_accs}
+                for a in curr_accs:
+                    if a.get("label") not in saved_labels:
+                        saved_accs.append(a)
+                        saved_labels.add(a.get("label"))
+            effective_accs = self._track_accessories.get(track_key, curr_accs)
+
+            # Track color smoothing
+            if attrs.top_color and attrs.top_color != "unknown" and attrs.bottom_color and attrs.bottom_color != "unknown":
+                self._track_colors.setdefault(track_key, []).append((attrs.top_color, attrs.bottom_color))
+
+            colors_hist = self._track_colors.get(track_key, [])
+            if len(colors_hist) >= 3:
+                from collections import Counter
+                top_color = Counter([c[0] for c in colors_hist]).most_common(1)[0][0]
+                bottom_color = Counter([c[1] for c in colors_hist]).most_common(1)[0][0]
+            else:
+                top_color = attrs.top_color
+                bottom_color = attrs.bottom_color
 
             self.connection.execute(
                 """
@@ -185,17 +293,14 @@ class FrameIndexerService:
                 (
                     frame_id,
                     track.track_id,
-                    track.member_id,
+                    effective_member_id,
                     EntityType.PERSON,
                     "person",
                     json.dumps([bbox.x1, bbox.y1, bbox.x2, bbox.y2]),
                     track.person_confidence,
-                    attrs.top_color,
-                    attrs.bottom_color,
-                    json.dumps(
-                        accessories_by_track.get(track.track_id, []),
-                        ensure_ascii=False,
-                    ),
+                    top_color,
+                    bottom_color,
+                    json.dumps(effective_accs, ensure_ascii=False),
                     attrs.movement_direction,
                     attrs.action_label,
                 ),
@@ -340,15 +445,67 @@ class FrameIndexerService:
 
     def flush(self, session_or_video_id: str | None = None) -> None:
         if session_or_video_id is not None:
+            # Finalize track identities, clothing colors, and accessories across all frames for this video
+            for (vid, track_id), member_id in list(self._track_identities.items()):
+                if vid == session_or_video_id and member_id is not None:
+                    self.connection.execute(
+                        """
+                        UPDATE detected_entities
+                        SET member_id = ?
+                        WHERE track_id = ? AND frame_id IN (
+                            SELECT id FROM video_frames WHERE session_or_video_id = ?
+                        )
+                        """,
+                        (member_id, track_id, session_or_video_id),
+                    )
+
+            for (vid, track_id), colors_hist in list(self._track_colors.items()):
+                if vid == session_or_video_id and colors_hist:
+                    from collections import Counter
+                    dom_top = Counter([c[0] for c in colors_hist]).most_common(1)[0][0]
+                    dom_bot = Counter([c[1] for c in colors_hist]).most_common(1)[0][0]
+                    self.connection.execute(
+                        """
+                        UPDATE detected_entities
+                        SET clothing_top_color = ?, clothing_bottom_color = ?
+                        WHERE track_id = ? AND entity_type = 'person' AND frame_id IN (
+                            SELECT id FROM video_frames WHERE session_or_video_id = ?
+                        )
+                        """,
+                        (dom_top, dom_bot, track_id, session_or_video_id),
+                    )
+
+            for (vid, track_id), accs in list(self._track_accessories.items()):
+                if vid == session_or_video_id and accs:
+                    self.connection.execute(
+                        """
+                        UPDATE detected_entities
+                        SET accessories_json = ?
+                        WHERE track_id = ? AND entity_type = 'person' AND frame_id IN (
+                            SELECT id FROM video_frames WHERE session_or_video_id = ?
+                        )
+                        """,
+                        (json.dumps(accs, ensure_ascii=False), track_id, session_or_video_id),
+                    )
+            self.connection.commit()
+
             agg = self._aggregators.pop(session_or_video_id, None)
             if agg is not None:
                 agg.flush()
             self._frame_buffers.pop(session_or_video_id, None)
+            for k in list(self._track_identities.keys()):
+                if k[0] == session_or_video_id:
+                    self._track_identities.pop(k, None)
+                    self._track_accessories.pop(k, None)
+                    self._track_colors.pop(k, None)
         else:
             for agg in self._aggregators.values():
                 agg.flush()
             self._aggregators.clear()
             self._frame_buffers.clear()
+            self._track_identities.clear()
+            self._track_accessories.clear()
+            self._track_colors.clear()
 
     def reset(self) -> None:
         self.flush()

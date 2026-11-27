@@ -10,14 +10,14 @@ COLOR_PALETTE = {
     "red_alt": (np.array([170, 70, 50]), np.array([180, 255, 255])),
     "pink": (np.array([145, 50, 150]), np.array([170, 255, 255])),
     "purple": (np.array([125, 50, 40]), np.array([150, 255, 255])),
-    "blue": (np.array([90, 50, 50]), np.array([125, 255, 255])),
+    "blue": (np.array([85, 35, 35]), np.array([130, 255, 255])),
     "green": (np.array([35, 50, 50]), np.array([85, 255, 255])),
-    "yellow": (np.array([21, 70, 70]), np.array([35, 255, 255])),
-    "orange": (np.array([11, 70, 150]), np.array([20, 255, 255])),
-    "brown": (np.array([6, 60, 20]), np.array([20, 255, 149])),
+    "yellow": (np.array([23, 70, 70]), np.array([35, 255, 255])),
+    "orange": (np.array([11, 70, 150]), np.array([22, 255, 255])),
+    "brown": (np.array([8, 80, 85]), np.array([22, 255, 150])),
     "white": (np.array([0, 0, 180]), np.array([180, 40, 255])),
-    "black": (np.array([0, 0, 0]), np.array([180, 255, 50])),
-    "grey": (np.array([0, 0, 50]), np.array([180, 40, 180])),
+    "black": (np.array([0, 0, 0]), np.array([180, 255, 80])),
+    "grey": (np.array([0, 0, 80]), np.array([180, 40, 180])),
 }
 
 
@@ -54,7 +54,7 @@ class ColorAnalyzer:
         if best_count / total_pixels < 0.15:
             # Nếu không có màu nào chiếm ưu thế rõ ràng, phân loại theo độ sáng
             mean_v = float(np.mean(hsv[:, :, 2]))
-            if mean_v < 60:
+            if mean_v < 80:
                 return "black"
             if mean_v > 180:
                 return "white"

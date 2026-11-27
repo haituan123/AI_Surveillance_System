@@ -93,7 +93,7 @@ class ThreatAndObjectDetector:
 
     def __init__(
         self,
-        confidence_threshold: float = 0.25,
+        confidence_threshold: float = 0.20,
         weapon_confidence_threshold: float = 0.15,
     ) -> None:
         self.confidence_threshold = confidence_threshold
@@ -102,20 +102,21 @@ class ThreatAndObjectDetector:
     @staticmethod
     def detect_flame_regions(
         frame_bgr: np.ndarray,
-        min_area: int = 120,
+        min_area: int = 350,
+        person_boxes: list[BoundingBox] | None = None,
     ) -> list[tuple[BoundingBox, float]]:
         """Detects active fire/flame regions using combined RGB and HSV color space analysis."""
         if frame_bgr is None or frame_bgr.size == 0:
             return []
 
-        # 1. RGB condition: Intense red component (R > G > B and R > 165)
+        # 1. RGB condition: Intense bright orange/yellow flame (R >= 225, G >= 100, B <= 90, R - B >= 90, R > G)
         b, g, r = cv2.split(frame_bgr)
-        rgb_mask = (r > 165) & (r > g) & (g > b)
+        rgb_mask = (r >= 225) & (g >= 100) & (b <= 90) & (r.astype(int) - b.astype(int) >= 90) & (r > g)
 
-        # 2. HSV condition: Hue in red-to-yellow range, strong saturation & high luminance
+        # 2. HSV condition: Hue in orange-yellow flame range, strong saturation & high luminance
         hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
         h, s, v = cv2.split(hsv)
-        hsv_mask = ((h <= 28) | (h >= 165)) & (s >= 40) & (v >= 150)
+        hsv_mask = (h <= 24) & (s >= 100) & (v >= 210)
 
         combined = (rgb_mask & hsv_mask).astype(np.uint8) * 255
         kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
@@ -128,6 +129,25 @@ class ThreatAndObjectDetector:
             if area >= min_area:
                 x, y, w, h_box = cv2.boundingRect(cnt)
                 bbox = BoundingBox(x1=x, y1=y, x2=x + w, y2=y + h_box)
+
+                # Flame regions MUST NOT intersect with person bounding boxes (clothing/skin/reflections)
+                if person_boxes:
+                    is_on_person = False
+                    for pb in person_boxes:
+                        px1 = pb.x1 - 15
+                        py1 = pb.y1 - 15
+                        px2 = pb.x2 + 15
+                        py2 = pb.y2 + 15
+                        ix1 = max(bbox.x1, px1)
+                        iy1 = max(bbox.y1, py1)
+                        ix2 = min(bbox.x2, px2)
+                        iy2 = min(bbox.y2, py2)
+                        if ix2 > ix1 and iy2 > iy1:
+                            is_on_person = True
+                            break
+                    if is_on_person:
+                        continue
+
                 conf = min(0.95, 0.72 + min(0.23, area / 2000.0))
                 flames.append((bbox, round(conf, 2)))
         return flames
@@ -192,7 +212,7 @@ class ThreatAndObjectDetector:
 
         # Visual fire detection fallback if no model detected fire directly
         if frame_bgr is not None and not any(o.label == "fire" for o in detected_objects):
-            for flame_box, flame_conf in self.detect_flame_regions(frame_bgr):
+            for flame_box, flame_conf in self.detect_flame_regions(frame_bgr, person_boxes=person_boxes):
                 detected_objects.append(
                     DetectedObject(
                         label="fire",
@@ -218,7 +238,6 @@ class ThreatAndObjectDetector:
                     "cell phone", "phone", "laptop",
                     "motorcycle", "motorbike", "bicycle", "bike", "scooter"
                 ]:
-
 
                     for pbox in person_boxes:
                         if self._is_interacting(pbox, obj.bounding_box, label=obj.label):
@@ -246,6 +265,16 @@ class ThreatAndObjectDetector:
                                         threat_type=specific_threat,
                                         confidence=conf,
                                         description_en=f"Possible {specific_threat.value} with {obj.label}",
+                                        bounding_box=pbox,
+                                    )
+                                )
+                            # Drive-by motorcycle robbery frequently snatches phones / bags
+                            if specific_threat == ThreatType.ROBBERY_MOTORBIKE:
+                                threat_events.append(
+                                    ThreatEvent(
+                                        threat_type=ThreatType.ROBBERY_PHONE,
+                                        confidence=conf,
+                                        description_en=f"Possible drive-by snatch robbery with {obj.label}",
                                         bounding_box=pbox,
                                     )
                                 )
@@ -281,8 +310,8 @@ class ThreatAndObjectDetector:
                 return True
             return False
 
-        # Accessories / Phones / Backpacks: Require significant overlap (>0.35)
-        return overlap_ratio > 0.35
+        # Accessories / Phones / Backpacks: Require significant overlap (>0.30)
+        return overlap_ratio > 0.30
 
 
 def annotate_threat_events(
