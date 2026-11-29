@@ -3,7 +3,7 @@ from collections.abc import Iterator
 
 from backend.app.config import DATABASE_PATH, ensure_runtime_directories
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 
 def get_connection() -> sqlite3.Connection:
@@ -137,6 +137,80 @@ def _migrate_danger_threats_types(connection: sqlite3.Connection) -> None:
         pass
 
 
+def _migrate_alert_hazard_types(connection: sqlite3.Connection) -> None:
+    """Expand the alerts CHECK constraint for confirmed fire/smoke/explosion events."""
+    try:
+        row = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='alerts'"
+        ).fetchone()
+        if not row or not row[0]:
+            return
+        _ensure_column(connection, "alerts", "security_event_id", "INTEGER")
+        sql = str(row[0])
+        if all(f"'{value}'" in sql for value in ("fire", "smoke", "explosion")):
+            return
+        connection.execute("PRAGMA foreign_keys = OFF")
+        connection.execute(
+            """
+            CREATE TABLE alerts_migrated (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id INTEGER NOT NULL,
+                camera_id INTEGER NOT NULL,
+                detection_log_id INTEGER,
+                member_id INTEGER,
+                security_event_id INTEGER,
+                alert_type TEXT NOT NULL
+                    CHECK(alert_type IN (
+                        'unknown_person', 'restricted_area', 'loitering',
+                        'knife_threat', 'weapon_drawn', 'fire_smoke',
+                        'fire', 'smoke', 'explosion', 'theft', 'violence'
+                    )),
+                message TEXT NOT NULL,
+                confidence REAL CHECK(
+                    confidence IS NULL OR (confidence >= -1.0 AND confidence <= 1.0)
+                ),
+                snapshot_path TEXT,
+                is_read INTEGER NOT NULL DEFAULT 0 CHECK(is_read IN (0, 1)),
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(session_id)
+                    REFERENCES surveillance_sessions(id) ON DELETE CASCADE,
+                FOREIGN KEY(camera_id) REFERENCES cameras(id),
+                FOREIGN KEY(detection_log_id)
+                    REFERENCES detection_logs(id) ON DELETE SET NULL,
+                FOREIGN KEY(member_id) REFERENCES people(id) ON DELETE SET NULL,
+                FOREIGN KEY(security_event_id) REFERENCES security_events(id) ON DELETE SET NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO alerts_migrated (
+                id, session_id, camera_id, detection_log_id, member_id,
+                security_event_id, alert_type, message, confidence, snapshot_path, is_read, created_at
+            )
+            SELECT
+                id, session_id, camera_id, detection_log_id, member_id,
+                security_event_id, alert_type, message, confidence, snapshot_path, is_read, created_at
+            FROM alerts
+            """
+        )
+        connection.execute("DROP TABLE alerts")
+        connection.execute("ALTER TABLE alerts_migrated RENAME TO alerts")
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_alerts_created ON alerts(created_at DESC)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_alerts_camera_created "
+            "ON alerts(camera_id, created_at DESC)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_alerts_unread ON alerts(is_read, created_at DESC)"
+        )
+        connection.execute("PRAGMA foreign_keys = ON")
+    except Exception:
+        pass
+
+
 def _ensure_column(
     connection: sqlite3.Connection,
     table_name: str,
@@ -238,6 +312,7 @@ def create_schema(connection: sqlite3.Connection) -> None:
             camera_id INTEGER NOT NULL,
             detection_log_id INTEGER,
             member_id INTEGER,
+            security_event_id INTEGER,
             alert_type TEXT NOT NULL
                 CHECK(alert_type IN (
                     'unknown_person',
@@ -246,6 +321,9 @@ def create_schema(connection: sqlite3.Connection) -> None:
                     'knife_threat',
                     'weapon_drawn',
                     'fire_smoke',
+                    'fire',
+                    'smoke',
+                    'explosion',
                     'theft',
                     'violence'
                 )),
@@ -261,10 +339,13 @@ def create_schema(connection: sqlite3.Connection) -> None:
             FOREIGN KEY(camera_id) REFERENCES cameras(id),
             FOREIGN KEY(detection_log_id)
                 REFERENCES detection_logs(id) ON DELETE SET NULL,
-            FOREIGN KEY(member_id) REFERENCES people(id) ON DELETE SET NULL
+            FOREIGN KEY(member_id) REFERENCES people(id) ON DELETE SET NULL,
+            FOREIGN KEY(security_event_id) REFERENCES security_events(id) ON DELETE SET NULL
         )
         """
     )
+    _migrate_alert_hazard_types(connection)
+
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS zones (

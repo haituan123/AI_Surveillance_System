@@ -50,6 +50,7 @@ class TrackAnalysis:
     member_id: int | None
     similarity: float | None
     face_confidence: float | None
+    face_observation_fresh: bool = True
 
 
 @dataclass(frozen=True)

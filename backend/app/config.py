@@ -45,6 +45,13 @@ def _float_setting(name: str, default: float) -> float:
     return float(value) if value is not None else default
 
 
+def _bool_setting(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
 BACKEND_HOST = os.getenv("BACKEND_HOST", "127.0.0.1")
 BACKEND_PORT = _int_setting("BACKEND_PORT", 8000)
 CORS_ORIGINS = [
@@ -107,6 +114,10 @@ PERSON_DETECTION_THRESHOLD = _float_setting(
     "PERSON_DETECTION_THRESHOLD",
     0.40,
 )
+WEAPON_DETECTION_THRESHOLD = _float_setting(
+    "WEAPON_DETECTION_THRESHOLD",
+    0.15,
+)
 RECOGNITION_BUFFER_SIZE = _int_setting("RECOGNITION_BUFFER_SIZE", 10)
 TRACK_FACE_PADDING_RATIO = _float_setting("TRACK_FACE_PADDING_RATIO", 0.40)
 INSIGHTFACE_DET_SIZE = (
@@ -116,6 +127,59 @@ INSIGHTFACE_DET_SIZE = (
 YOLO_MODEL_PATH = str(
     _path_setting("YOLO_MODEL_PATH", YOLO_MODELS_DIR / "yolov8n.pt")
 )
+LIVE_OBJECT_DETECTION_FPS = _float_setting("LIVE_OBJECT_DETECTION_FPS", 4.0)
+LIVE_FACE_RECOGNITION_FPS = _float_setting("LIVE_FACE_RECOGNITION_FPS", 5.0)
+LIVE_YOLO_IMAGE_SIZE = _int_setting("LIVE_YOLO_IMAGE_SIZE", 416)
+LIVE_YOLO_HALF = _bool_setting("LIVE_YOLO_HALF", True)
+LIVE_FRAME_JPEG_QUALITY = _int_setting("LIVE_FRAME_JPEG_QUALITY", 85)
+DFINE_ENABLED = _bool_setting("DFINE_ENABLED", False)
+DFINE_MODELS_DIR = MODELS_DIR / "detection"
+DFINE_MODEL_PATH = str(
+    _path_setting("DFINE_MODEL_PATH", DFINE_MODELS_DIR / "dfine_s.pt")
+)
+DFINE_SOURCE_ROOT = _path_setting(
+    "DFINE_SOURCE_ROOT",
+    BASE_DIR.parent / "training" / ".third_party" / "D-FINE",
+)
+DFINE_DEVICE = os.getenv("DFINE_DEVICE", "auto").strip() or "auto"
+DFINE_CONFIDENCE = _float_setting("DFINE_CONFIDENCE", 0.25)
+HAZARD_MODELS_DIR = _path_setting("HAZARD_MODELS_DIR", MODELS_DIR / "hazard")
+HAZARD_DETECTION_ENABLED = _bool_setting("HAZARD_DETECTION_ENABLED", False)
+HAZARD_DEVICE = os.getenv("HAZARD_DEVICE", "auto").strip() or "auto"
+HAZARD_EVENT_COOLDOWN_SECONDS = _float_setting(
+    "HAZARD_EVENT_COOLDOWN_SECONDS",
+    3.0,
+)
+HAZARD_MAX_GAP_SECONDS = _float_setting("HAZARD_MAX_GAP_SECONDS", 5.0)
+
+FIRE_SMOKE_MODEL_PATH = str(
+    _path_setting(
+        "FIRE_SMOKE_MODEL_PATH",
+        HAZARD_MODELS_DIR / "fire_smoke.pt",
+    )
+)
+FIRE_SMOKE_CONFIDENCE = _float_setting("FIRE_SMOKE_CONFIDENCE", 0.50)
+FIRE_SMOKE_ANALYSIS_FPS = _float_setting("FIRE_SMOKE_ANALYSIS_FPS", 4.0)
+FIRE_SMOKE_MIN_CONFIRMATIONS = _int_setting(
+    "FIRE_SMOKE_MIN_CONFIRMATIONS",
+    2,
+)
+FIRE_SMOKE_CONFIRMATION_WINDOW_SECONDS = _float_setting(
+    "FIRE_SMOKE_CONFIRMATION_WINDOW_SECONDS",
+    1.5,
+)
+
+EXPLOSION_MODEL_PATH = str(
+    _path_setting(
+        "EXPLOSION_MODEL_PATH",
+        HAZARD_MODELS_DIR / "explosion.torchscript",
+    )
+)
+EXPLOSION_CONFIDENCE = _float_setting("EXPLOSION_CONFIDENCE", 0.70)
+EXPLOSION_ANALYSIS_FPS = _float_setting("EXPLOSION_ANALYSIS_FPS", 8.0)
+EXPLOSION_CLIP_FRAMES = _int_setting("EXPLOSION_CLIP_FRAMES", 16)
+EXPLOSION_WINDOW_SECONDS = _float_setting("EXPLOSION_WINDOW_SECONDS", 2.0)
+EXPLOSION_STRIDE_SECONDS = _float_setting("EXPLOSION_STRIDE_SECONDS", 0.5)
 CAMERA_READ_FAILURE_LIMIT = _int_setting("CAMERA_READ_FAILURE_LIMIT", 5)
 SURVEILLANCE_STOP_TIMEOUT_SECONDS = _float_setting(
     "SURVEILLANCE_STOP_TIMEOUT_SECONDS",
@@ -160,7 +224,7 @@ VIDEO_QA_ANALYSIS_FPS = _float_setting(
 )
 LIVE_QA_ANALYSIS_FPS = _float_setting(
     "LIVE_QA_ANALYSIS_FPS",
-    2.0,
+    1.0,
 )
 ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
 
@@ -175,6 +239,8 @@ RUNTIME_DIRECTORIES = (
     MODELS_DIR,
     INSIGHTFACE_ROOT,
     YOLO_MODELS_DIR,
+    HAZARD_MODELS_DIR,
+    DFINE_MODELS_DIR,
 )
 
 

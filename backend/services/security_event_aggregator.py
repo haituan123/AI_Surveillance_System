@@ -5,7 +5,6 @@ from typing import Any
 
 from backend.ai.contracts import BoundingBox, FrameAnalysis
 
-
 EVENT_TYPE_MAP = {
     "knife_threat": "knife_present",
     "weapon_drawn": "weapon_present",
@@ -48,12 +47,14 @@ class SecurityEventAggregator:
         min_confirmations: int = 1,
         max_gap_seconds: float = 1.0,
         model_version: str = "rule-v1",
+        hazard_min_confirmations: int = 2,
     ) -> None:
         self.connection = connection
         self.session_or_video_id = session_or_video_id
         self.min_confirmations = max(1, int(min_confirmations))
         self.max_gap_seconds = max(0.0, float(max_gap_seconds))
         self.model_version = model_version
+        self.hazard_min_confirmations = max(1, int(hazard_min_confirmations))
         self._states: dict[tuple[str, str], _EventState] = {}
 
     def process_frame(
@@ -141,7 +142,15 @@ class SecurityEventAggregator:
                 state.best_snapshot_path = str(frame["frame_path"] or "")
                 state.best_bbox = observation["bbox"]
 
-            if state.event_id is None and state.confirmations >= self.min_confirmations:
+            required_confirmations = (
+                self.hazard_min_confirmations
+                if state.event_type in {"fire_smoke", "fire", "smoke"}
+                else self.min_confirmations
+            )
+            if (
+                state.event_id is None
+                and state.confirmations >= required_confirmations
+            ):
                 state.event_id = self._insert_state(state)
             elif state.event_id is not None:
                 self._update_state(state)

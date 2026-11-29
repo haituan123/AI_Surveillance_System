@@ -43,10 +43,13 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
   VideoAnalysisStatusModel? _videoStatus;
   VideoAnalysisResultsModel? _videoResults;
   Timer? _liveTimer;
+  Timer? _liveMetadataTimer;
   Timer? _videoTimer;
-  bool _livePollInFlight = false;
+  bool _liveFramePollInFlight = false;
+  bool _liveMetadataPollInFlight = false;
   bool _videoPollInFlight = false;
-  int _livePollFailures = 0;
+  int _liveFramePollFailures = 0;
+  int _liveMetadataPollFailures = 0;
   int _videoPollFailures = 0;
   bool _busy = false;
   String? _error;
@@ -59,7 +62,7 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
 
   @override
   void dispose() {
-    _liveTimer?.cancel();
+    _cancelLivePolling();
     _videoTimer?.cancel();
     _zoneNameController.dispose();
     super.dispose();
@@ -88,7 +91,9 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
         _zones = zones;
         _draftZonePoints = const [];
       });
-      if (status.running) _startLivePolling();
+      if (status.running && _mode == _SurveillanceMode.live) {
+        _startLivePolling();
+      }
     });
   }
 
@@ -234,7 +239,7 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
   Future<void> _stopLive() async {
     await _guard(() async {
       final status = await _service.stopSurveillance();
-      _liveTimer?.cancel();
+      _cancelLivePolling();
       if (!mounted) return;
       setState(() {
         _liveStatus = status;
@@ -250,48 +255,92 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
   }
 
   void _startLivePolling() {
-    _liveTimer?.cancel();
-    _pollLive();
+    _cancelLivePolling();
+    if (_mode != _SurveillanceMode.live || _liveStatus?.running != true) {
+      return;
+    }
+    _liveFramePollFailures = 0;
+    _liveMetadataPollFailures = 0;
+    _pollLiveFrame();
+    _pollLiveMetadata();
     _liveTimer = Timer.periodic(
-      const Duration(milliseconds: 700),
-      (_) => _pollLive(),
+      const Duration(milliseconds: 40),
+      (_) => _pollLiveFrame(),
+    );
+    _liveMetadataTimer = Timer.periodic(
+      const Duration(milliseconds: 500),
+      (_) => _pollLiveMetadata(),
     );
   }
 
-  Future<void> _pollLive() async {
-    if (_livePollInFlight) return;
-    _livePollInFlight = true;
+  void _cancelLivePolling() {
+    _liveTimer?.cancel();
+    _liveMetadataTimer?.cancel();
+    _liveTimer = null;
+    _liveMetadataTimer = null;
+  }
+
+  Future<void> _pollLiveFrame() async {
+    if (_liveFramePollInFlight ||
+        _mode != _SurveillanceMode.live ||
+        _liveStatus?.running != true) {
+      return;
+    }
+    _liveFramePollInFlight = true;
     try {
-      final status = await _service.surveillanceStatus();
-      LatestAnalysisModel? latest;
-      Uint8List? frame;
-      if (status.running) {
-        latest = await _service.latestAnalysis();
-        frame = await _service.liveFrame();
+      final frame = await _service.liveFrame();
+      if (!mounted ||
+          _mode != _SurveillanceMode.live ||
+          _liveStatus?.running != true ||
+          frame == null) {
+        return;
       }
-      if (!mounted) return;
       setState(() {
-        _livePollFailures = 0;
-        _liveStatus = status;
-        if (latest != null) {
-          _latest = latest;
+        _liveFramePollFailures = 0;
+        _frame = frame;
+      });
+    } catch (error) {
+      if (mounted && _mode == _SurveillanceMode.live) {
+        _liveFramePollFailures += 1;
+        if (_liveFramePollFailures >= 3) {
+          setState(() => _error = friendlyErrorMessage(error));
         }
-        if (frame != null) _frame = frame;
+      }
+    } finally {
+      _liveFramePollInFlight = false;
+    }
+  }
+
+  Future<void> _pollLiveMetadata() async {
+    if (_liveMetadataPollInFlight || _mode != _SurveillanceMode.live) return;
+    _liveMetadataPollInFlight = true;
+    try {
+      final values = await Future.wait<Object?>([
+        _service.surveillanceStatus().then<Object?>((value) => value),
+        _service.latestAnalysis().then<Object?>((value) => value),
+      ]);
+      final status = values[0] as SurveillanceStatusModel;
+      final latest = values[1] as LatestAnalysisModel?;
+      if (!mounted || _mode != _SurveillanceMode.live) return;
+      setState(() {
+        _liveMetadataPollFailures = 0;
+        _liveStatus = status;
+        if (latest != null) _latest = latest;
         if (!status.running) {
           _latest = null;
           _frame = null;
         }
       });
-      if (!status.running) _liveTimer?.cancel();
+      if (!status.running) _cancelLivePolling();
     } catch (error) {
-      if (mounted) {
-        _livePollFailures += 1;
-        if (_livePollFailures >= 3) {
+      if (mounted && _mode == _SurveillanceMode.live) {
+        _liveMetadataPollFailures += 1;
+        if (_liveMetadataPollFailures >= 3) {
           setState(() => _error = friendlyErrorMessage(error));
         }
       }
     } finally {
-      _livePollInFlight = false;
+      _liveMetadataPollInFlight = false;
     }
   }
 
@@ -339,6 +388,7 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
 
   void _startVideoPolling() {
     _videoTimer?.cancel();
+    if (_mode != _SurveillanceMode.uploadedVideo) return;
     _pollVideo();
     _videoTimer = Timer.periodic(
       const Duration(milliseconds: 700),
@@ -347,7 +397,9 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
   }
 
   Future<void> _pollVideo() async {
-    if (_videoPollInFlight) return;
+    if (_videoPollInFlight || _mode != _SurveillanceMode.uploadedVideo) {
+      return;
+    }
     final jobId = _videoStatus?.jobId;
     if (jobId == null) return;
     _videoPollInFlight = true;
@@ -360,7 +412,7 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
         if (error.statusCode != 404) rethrow;
       }
       final frame = await _service.videoFrame(jobId);
-      if (!mounted) return;
+      if (!mounted || _mode != _SurveillanceMode.uploadedVideo) return;
       setState(() {
         _videoPollFailures = 0;
         _videoStatus = status;
@@ -372,7 +424,7 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
       });
       if (!status.isActive) _videoTimer?.cancel();
     } catch (error) {
-      if (mounted) {
+      if (mounted && _mode == _SurveillanceMode.uploadedVideo) {
         _videoPollFailures += 1;
         if (_videoPollFailures >= 3) {
           setState(() => _error = friendlyErrorMessage(error));
@@ -419,7 +471,17 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
   }
 
   void _setMode(Set<_SurveillanceMode> value) {
-    setState(() => _mode = value.single);
+    final nextMode = value.single;
+    if (nextMode == _mode) return;
+    setState(() => _mode = nextMode);
+    if (nextMode == _SurveillanceMode.live) {
+      _videoTimer?.cancel();
+      _videoTimer = null;
+      if (_liveStatus?.running == true) _startLivePolling();
+    } else {
+      _cancelLivePolling();
+      if (_videoStatus?.isActive == true) _startVideoPolling();
+    }
   }
 
   @override

@@ -29,6 +29,7 @@ def make_track(
     member_id=None,
     similarity=0.20,
     bounding_box=BoundingBox(1, 1, 10, 12),
+    face_observation_fresh=True,
 ):
     return TrackAnalysis(
         track_id=track_id,
@@ -38,6 +39,7 @@ def make_track(
         member_id=member_id,
         similarity=similarity,
         face_confidence=0.92,
+        face_observation_fresh=face_observation_fresh,
     )
 
 
@@ -147,6 +149,27 @@ class LiveEventRecorderTestCase(unittest.TestCase):
         self.assertEqual(repeated_after_cooldown, [])
         self.assertEqual(self.counts(), (1, 1))
         self.assertEqual(len(list(self.snapshots_dir.glob("*.jpg"))), 1)
+
+    def test_cached_unknown_frames_do_not_count_as_new_face_confirmations(self):
+        recorder = self.recorder(confirmation=3)
+        fresh_unknown = make_track()
+        cached_unknown = make_track(face_observation_fresh=False)
+
+        recorder.process(make_analysis(0, 0.0, fresh_unknown), b"jpeg-0")
+        recorder.process(make_analysis(1, 0.1, cached_unknown), b"jpeg-1")
+        recorder.process(make_analysis(2, 0.2, cached_unknown), b"jpeg-2")
+
+        self.assertEqual(self.counts(), (0, 0))
+
+        recorder.process(make_analysis(3, 0.3, fresh_unknown), b"jpeg-3")
+        self.assertEqual(self.counts(), (0, 0))
+        events = recorder.process(
+            make_analysis(4, 0.4, fresh_unknown),
+            b"jpeg-4",
+        )
+
+        self.assertEqual(len(events), 1)
+        self.assertEqual(self.counts(), (1, 1))
 
     def test_unknown_track_can_alert_again_after_it_disappears(self):
         recorder = self.recorder(confirmation=1, cooldown=3)
@@ -263,6 +286,63 @@ class LiveEventRecorderTestCase(unittest.TestCase):
         self.assertEqual(
             rows[1]["message"],
             "Unknown person entered Storage",
+        )
+
+    def test_restricted_zone_alert_retries_after_database_failure(self):
+        zone = RestrictedZone(
+            id=9,
+            camera_id=self.camera_id,
+            name="Loading bay",
+            points=(
+                ZonePoint(0, 0),
+                ZonePoint(12, 0),
+                ZonePoint(12, 14),
+                ZonePoint(0, 14),
+            ),
+        )
+        recorder = LiveEventRecorder(
+            self.connection,
+            session_id=self.session_id,
+            camera_id=self.camera_id,
+            snapshots_dir=self.snapshots_dir,
+            unknown_confirmation_frames=1,
+            restricted_zones=[zone],
+            restricted_zone_dwell_seconds=3,
+            restricted_zone_alert_cooldown_seconds=0,
+        )
+        inside = make_track()
+        recorder.process(make_analysis(0, 0.0, inside), b"jpeg-0")
+        self.connection.execute(
+            """
+            CREATE TRIGGER reject_restricted_area_alert
+            BEFORE INSERT ON alerts
+            WHEN NEW.alert_type = 'restricted_area'
+            BEGIN
+                SELECT RAISE(ABORT, 'temporary alert write failure');
+            END
+            """
+        )
+        self.connection.commit()
+
+        with self.assertRaisesRegex(
+            sqlite3.IntegrityError,
+            "temporary alert write failure",
+        ):
+            recorder.process(make_analysis(1, 3.0, inside), b"jpeg-1")
+
+        self.connection.execute("DROP TRIGGER reject_restricted_area_alert")
+        self.connection.commit()
+        retried = recorder.process(make_analysis(2, 3.1, inside), b"jpeg-2")
+
+        self.assertEqual(
+            [event.alert_type.value for event in retried],
+            ["restricted_area"],
+        )
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM alerts WHERE alert_type = 'restricted_area'"
+            ).fetchone()[0],
+            1,
         )
 
     def test_restricted_zone_dwell_resets_after_unknown_leaves_zone(self):

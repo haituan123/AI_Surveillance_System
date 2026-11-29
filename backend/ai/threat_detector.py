@@ -5,6 +5,7 @@ import cv2
 import numpy as np
 
 from backend.ai.contracts import BoundingBox
+from backend.app.config import WEAPON_DETECTION_THRESHOLD
 from backend.app.models import EntityType, ThreatType
 
 
@@ -14,6 +15,7 @@ class DetectedObject:
     entity_type: EntityType
     bounding_box: BoundingBox
     confidence: float
+    track_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -22,21 +24,25 @@ class ThreatEvent:
     confidence: float
     description_en: str
     bounding_box: BoundingBox | None = None
+    detected_label: str | None = None
+    model_name: str | None = None
+    model_version: str | None = None
+    metadata: dict[str, Any] | None = None
 
 
 # COCO / Object Detection class mapping for CCTV threats & objects
 THREAT_CLASS_MAP = {
     # Weapons & Violence
-    "knife": (ThreatType.KNIFE_THREAT, EntityType.WEAPON, "Person detected holding a knife"),
+    "knife": (ThreatType.KNIFE_THREAT, EntityType.WEAPON, "Knife object detected; handling is not verified"),
     "scissors": (ThreatType.KNIFE_THREAT, EntityType.WEAPON, "Sharp object detected"),
     "dagger": (ThreatType.KNIFE_THREAT, EntityType.WEAPON, "Dagger detected"),
     "machete": (ThreatType.KNIFE_THREAT, EntityType.WEAPON, "Machete detected"),
     "sword": (ThreatType.KNIFE_THREAT, EntityType.WEAPON, "Sword/Blade detected"),
-    "gun": (ThreatType.WEAPON_DRAWN, EntityType.WEAPON, "Firearm detected"),
-    "pistol": (ThreatType.WEAPON_DRAWN, EntityType.WEAPON, "Pistol detected"),
-    "rifle": (ThreatType.WEAPON_DRAWN, EntityType.WEAPON, "Rifle detected"),
-    "firearm": (ThreatType.WEAPON_DRAWN, EntityType.WEAPON, "Firearm detected"),
-    "handgun": (ThreatType.WEAPON_DRAWN, EntityType.WEAPON, "Handgun detected"),
+    "gun": (ThreatType.WEAPON_DRAWN, EntityType.WEAPON, "Firearm object detected; handling is not verified"),
+    "pistol": (ThreatType.WEAPON_DRAWN, EntityType.WEAPON, "Pistol object detected; handling is not verified"),
+    "rifle": (ThreatType.WEAPON_DRAWN, EntityType.WEAPON, "Rifle object detected; handling is not verified"),
+    "firearm": (ThreatType.WEAPON_DRAWN, EntityType.WEAPON, "Firearm object detected; handling is not verified"),
+    "handgun": (ThreatType.WEAPON_DRAWN, EntityType.WEAPON, "Handgun object detected; handling is not verified"),
     # Fire & Smoke
     "fire": (ThreatType.FIRE_SMOKE, EntityType.OBJECT, "Fire hazard detected"),
     "smoke": (ThreatType.FIRE_SMOKE, EntityType.OBJECT, "Smoke detected"),
@@ -94,10 +100,19 @@ class ThreatAndObjectDetector:
     def __init__(
         self,
         confidence_threshold: float = 0.20,
-        weapon_confidence_threshold: float = 0.15,
+        weapon_confidence_threshold: float = WEAPON_DETECTION_THRESHOLD,
+        *,
+        enable_flame_fallback: bool = True,
+        enable_fire_smoke_classes: bool = True,
     ) -> None:
-        self.confidence_threshold = confidence_threshold
-        self.weapon_confidence_threshold = weapon_confidence_threshold
+        self.confidence_threshold = float(confidence_threshold)
+        self.weapon_confidence_threshold = float(weapon_confidence_threshold)
+        if not np.isfinite(self.confidence_threshold) or not 0.0 <= self.confidence_threshold <= 1.0:
+            raise ValueError("confidence_threshold must be in [0,1]")
+        if not np.isfinite(self.weapon_confidence_threshold) or not 0.0 <= self.weapon_confidence_threshold <= 1.0:
+            raise ValueError("weapon_confidence_threshold must be in [0,1]")
+        self.enable_flame_fallback = enable_flame_fallback
+        self.enable_fire_smoke_classes = enable_fire_smoke_classes
 
     @staticmethod
     def detect_flame_regions(
@@ -162,8 +177,20 @@ class ThreatAndObjectDetector:
         threat_events: list[ThreatEvent] = []
 
         for det in raw_detections:
-            label = str(det.get("label", "")).lower()
-            conf = float(det.get("confidence", 0.0))
+            label = str(det.get("label", "")).strip().lower()
+            try:
+                conf = float(det.get("confidence", 0.0))
+                coordinates = tuple(
+                    float(det[key]) for key in ("x1", "y1", "x2", "y2")
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+            if (
+                not np.isfinite(conf)
+                or not 0.0 <= conf <= 1.0
+                or not np.isfinite(coordinates).all()
+            ):
+                continue
             threshold = (
                 self.weapon_confidence_threshold
                 if label in THREAT_CLASS_MAP
@@ -173,15 +200,42 @@ class ThreatAndObjectDetector:
             if conf < threshold:
                 continue
 
+            x1, y1, x2, y2 = (int(value) for value in coordinates)
+            if x2 <= x1 or y2 <= y1:
+                continue
+            if frame_bgr is not None and frame_bgr.size:
+                height, width = frame_bgr.shape[:2]
+                x1, x2 = max(0, x1), min(width, x2)
+                y1, y2 = max(0, y1), min(height, y2)
+                if x2 <= x1 or y2 <= y1:
+                    continue
             bbox = BoundingBox(
-                x1=int(det["x1"]),
-                y1=int(det["y1"]),
-                x2=int(det["x2"]),
-                y2=int(det["y2"]),
+                x1=x1,
+                y1=y1,
+                x2=x2,
+                y2=y2,
             )
+            try:
+                track_id = int(det["track_id"]) if det.get("track_id") is not None else None
+            except (TypeError, ValueError):
+                track_id = None
 
             # Check if it's a security threat
             if label in THREAT_CLASS_MAP:
+                if (
+                    not self.enable_fire_smoke_classes
+                    and label in {"fire", "smoke"}
+                ):
+                    detected_objects.append(
+                        DetectedObject(
+                            label,
+                            EntityType.OBJECT,
+                            bbox,
+                            conf,
+                            track_id,
+                        )
+                    )
+                    continue
                 threat_type, ent_type, desc = THREAT_CLASS_MAP[label]
                 detected_objects.append(
                     DetectedObject(
@@ -189,14 +243,25 @@ class ThreatAndObjectDetector:
                         entity_type=ent_type,
                         bounding_box=bbox,
                         confidence=conf,
+                        track_id=track_id,
                     )
                 )
+                metadata = {
+                    "event_semantics": "presence",
+                    "semantic_level": "presence",
+                }
+                if track_id is not None:
+                    metadata["object_track_id"] = track_id
                 threat_events.append(
                     ThreatEvent(
                         threat_type=threat_type,
                         confidence=conf,
                         description_en=desc,
                         bounding_box=bbox,
+                        detected_label=label,
+                        model_name=det.get("model_name"),
+                        model_version=det.get("model_version"),
+                        metadata=metadata,
                     )
                 )
             elif label in SURVEILLANCE_OBJECT_CLASSES:
@@ -207,19 +272,21 @@ class ThreatAndObjectDetector:
                         entity_type=ent_type,
                         bounding_box=bbox,
                         confidence=conf,
+                        track_id=track_id,
                     )
                 )
 
-        # Visual fire detection fallback if no model detected fire directly
-        if frame_bgr is not None and not any(o.label == "fire" for o in detected_objects):
-            for flame_box, flame_conf in self.detect_flame_regions(frame_bgr, person_boxes=person_boxes):
+        # Visual fallback runs only when configured; avoid duplicate hazard sources.
+        if (
+            self.enable_flame_fallback
+            and frame_bgr is not None
+            and not any(o.label == "fire" for o in detected_objects)
+        ):
+            for flame_box, flame_conf in self.detect_flame_regions(
+                frame_bgr, person_boxes=person_boxes
+            ):
                 detected_objects.append(
-                    DetectedObject(
-                        label="fire",
-                        entity_type=EntityType.OBJECT,
-                        bounding_box=flame_box,
-                        confidence=flame_conf,
-                    )
+                    DetectedObject("fire", EntityType.OBJECT, flame_box, flame_conf)
                 )
                 threat_events.append(
                     ThreatEvent(
@@ -227,6 +294,8 @@ class ThreatAndObjectDetector:
                         confidence=flame_conf,
                         description_en="Fire hazard detected via visual flame analysis",
                         bounding_box=flame_box,
+                        detected_label="fire",
+                        metadata={"event_semantics": "presence", "semantic_level": "presence"},
                     )
                 )
 
@@ -245,39 +314,39 @@ class ThreatAndObjectDetector:
                                 specific_threat = ThreatType.ROBBERY_BACKPACK
                             elif obj.label in ["cell phone", "phone", "laptop"]:
                                 specific_threat = ThreatType.ROBBERY_PHONE
-                            elif obj.label in ["motorcycle", "motorbike", "bicycle", "bike", "scooter"]:
+                            elif obj.label in ["motorcycle", "motorbike", "scooter"]:
                                 specific_threat = ThreatType.ROBBERY_MOTORBIKE
+                            elif obj.label in ["bicycle", "bike"]:
+                                # A bicycle interaction is not evidence of
+                                # motorbike robbery; retain only generic theft.
+                                specific_threat = ThreatType.THEFT
                             else:
                                 specific_threat = ThreatType.THEFT
 
                             conf = round(float(obj.confidence), 2)
                             threat_events.append(
                                 ThreatEvent(
-                                    threat_type=ThreatType.THEFT,
+                                    threat_type=specific_threat,
                                     confidence=conf,
-                                    description_en=f"Possible object taking interaction with {obj.label}",
+                                    description_en=(
+                                        f"Possible proximity/contact interaction with {obj.label}; "
+                                        "object transfer or theft is not verified"
+                                    ),
                                     bounding_box=pbox,
+                                    detected_label=obj.label,
+                                    metadata={
+                                        "event_semantics": "possible_interaction",
+                                        "semantic_level": "possible_interaction",
+                                        "interaction_basis": "bbox_overlap_or_proximity",
+                                        "object_label": obj.label,
+                                        **(
+                                            {"object_track_id": obj.track_id}
+                                            if obj.track_id is not None
+                                            else {}
+                                        ),
+                                    },
                                 )
                             )
-                            if specific_threat != ThreatType.THEFT:
-                                threat_events.append(
-                                    ThreatEvent(
-                                        threat_type=specific_threat,
-                                        confidence=conf,
-                                        description_en=f"Possible {specific_threat.value} with {obj.label}",
-                                        bounding_box=pbox,
-                                    )
-                                )
-                            # Drive-by motorcycle robbery frequently snatches phones / bags
-                            if specific_threat == ThreatType.ROBBERY_MOTORBIKE:
-                                threat_events.append(
-                                    ThreatEvent(
-                                        threat_type=ThreatType.ROBBERY_PHONE,
-                                        confidence=conf,
-                                        description_en=f"Possible drive-by snatch robbery with {obj.label}",
-                                        bounding_box=pbox,
-                                    )
-                                )
                             break
 
         return detected_objects, threat_events
@@ -306,9 +375,7 @@ class ThreatAndObjectDetector:
             ocx = (object_box.x1 + object_box.x2) / 2.0
             ocy = (object_box.y1 + object_box.y2) / 2.0
             max_dist = max(object_box.x2 - object_box.x1, object_box.y2 - object_box.y1) * 0.8
-            if ((pcx - ocx)**2 + (pcy - ocy)**2)**0.5 <= max_dist:
-                return True
-            return False
+            return ((pcx - ocx) ** 2 + (pcy - ocy) ** 2) ** 0.5 <= max_dist
 
         # Accessories / Phones / Backpacks: Require significant overlap (>0.30)
         return overlap_ratio > 0.30
@@ -317,11 +384,26 @@ class ThreatAndObjectDetector:
 def annotate_threat_events(
     frame_bgr: np.ndarray,
     threat_events: list[ThreatEvent],
+    *,
+    copy_frame: bool = True,
 ) -> np.ndarray:
-    annotated = frame_bgr.copy()
+    annotated = frame_bgr.copy() if copy_frame else frame_bgr
+    banner_index = 0
     for threat in threat_events:
         box = threat.bounding_box
         if box is None:
+            label = f"{threat.threat_type.value} {threat.confidence:.2f}"
+            cv2.putText(
+                annotated,
+                label,
+                (20, 34 + banner_index * 28),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (0, 0, 255),
+                2,
+                cv2.LINE_AA,
+            )
+            banner_index += 1
             continue
         label = f"{threat.threat_type.value} {threat.confidence:.2f}"
         cv2.rectangle(

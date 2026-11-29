@@ -10,3 +10,9 @@ onnxruntime==1.23.2
 insightface==0.7.3
 ultralytics>=8.3,<9
 lapx>=0.5,<1
+PyYAML>=6.0,<7
+tensorboard>=2.21,<3
+faster-coco-eval>=1.6.6,<2
+calflops==0.3.2
+transformers==5.24.0
+loguru==0.8.0

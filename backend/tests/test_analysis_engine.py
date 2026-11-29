@@ -85,6 +85,100 @@ class FrameAnalysisEngineTestCase(unittest.TestCase):
         self.assertAlmostEqual(analysis.similarity, 0.78)
         self.assertEqual(recognizer.crops[0].shape, (80, 70, 3))
 
+    def test_face_recognition_is_sampled_per_track_and_cached_between_samples(self):
+        tracker = FakePersonTracker([tracked_person()])
+        recognizer = FakeFaceRecognizer(
+            [
+                FaceObservation(True, 7, 0.80, 0.95),
+                FaceObservation(True, 9, 0.90, 0.96),
+            ]
+        )
+        engine = FrameAnalysisEngine(
+            tracker,
+            recognizer,
+            face_recognition_interval_seconds=0.5,
+        )
+
+        first = engine.analyze_frame(
+            self.frame,
+            frame_index=0,
+            timestamp_seconds=0.0,
+        )
+        tracker.tracks = [
+            tracked_person(
+                bounding_box=BoundingBox(12, 12, 82, 92),
+                confidence=0.82,
+            )
+        ]
+        between_samples = engine.analyze_frame(
+            self.frame,
+            frame_index=1,
+            timestamp_seconds=0.1,
+        )
+
+        self.assertEqual(len(recognizer.crops), 1)
+        self.assertTrue(first.tracks[0].face_observation_fresh)
+        self.assertFalse(between_samples.tracks[0].face_observation_fresh)
+        self.assertEqual(
+            between_samples.tracks[0].status,
+            first.tracks[0].status,
+        )
+        self.assertEqual(between_samples.tracks[0].member_id, 7)
+        self.assertEqual(
+            between_samples.tracks[0].bounding_box,
+            BoundingBox(12, 12, 82, 92),
+        )
+        self.assertAlmostEqual(
+            between_samples.tracks[0].person_confidence,
+            0.82,
+        )
+
+        final = engine.analyze_frame(
+            self.frame,
+            frame_index=2,
+            timestamp_seconds=0.5,
+        )
+
+        self.assertEqual(len(recognizer.crops), 2)
+        self.assertTrue(final.tracks[0].face_observation_fresh)
+        self.assertEqual(final.tracks[0].member_id, 9)
+
+    def test_face_recognition_cache_expires_after_track_disappears(self):
+        tracker = FakePersonTracker([tracked_person()])
+        recognizer = FakeFaceRecognizer(
+            [
+                FaceObservation(True, 7, 0.80, 0.95),
+                FaceObservation(True, 9, 0.90, 0.96),
+            ]
+        )
+        engine = FrameAnalysisEngine(
+            tracker,
+            recognizer,
+            face_recognition_interval_seconds=1.0,
+        )
+
+        engine.analyze_frame(
+            self.frame,
+            frame_index=0,
+            timestamp_seconds=0.0,
+        )
+        tracker.tracks = []
+        engine.analyze_frame(
+            self.frame,
+            frame_index=1,
+            timestamp_seconds=6.0,
+        )
+        tracker.tracks = [tracked_person()]
+        reappeared = engine.analyze_frame(
+            self.frame,
+            frame_index=2,
+            timestamp_seconds=6.1,
+        )
+
+        self.assertEqual(len(recognizer.crops), 2)
+        self.assertEqual(reappeared.tracks[0].member_id, 9)
+        self.assertTrue(reappeared.tracks[0].face_observation_fresh)
+
     def test_low_similarity_is_unknown(self):
         engine = FrameAnalysisEngine(
             FakePersonTracker([tracked_person()]),

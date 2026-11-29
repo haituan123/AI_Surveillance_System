@@ -14,20 +14,30 @@ RUN apt-get update \
         cmake \
         curl \
         ffmpeg \
+        git \
         libgl1 \
         libglib2.0-0 \
         libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
+ARG DFINE_GIT_COMMIT=956d1709314c2c6a4df6f34de232054578a7449f
+RUN git init /opt/dfine \
+    && git -C /opt/dfine remote add origin https://github.com/Peterande/D-FINE.git \
+    && git -C /opt/dfine fetch --depth 1 origin ${DFINE_GIT_COMMIT} \
+    && git -C /opt/dfine checkout --detach FETCH_HEAD \
+    && rm -rf /opt/dfine/.git
+
 COPY backend/requirements.txt /app/backend/requirements.txt
-ARG TORCH_VERSION=2.14.1
-ARG TORCHVISION_VERSION=0.29.1
+ARG TORCH_VERSION=2.15.0
+ARG TORCHVISION_VERSION=0.29.2
+ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu
 RUN python -m pip install --upgrade pip setuptools wheel \
     && python -m pip install \
-        --index-url https://download.pytorch.org/whl/cpu \
+        --index-url ${TORCH_INDEX_URL} \
         "torch==${TORCH_VERSION}" \
         "torchvision==${TORCHVISION_VERSION}" \
-    && python -m pip install -r /app/backend/requirements.txt
+    && python -m pip install -r /app/backend/requirements.txt \
+        "torch==${TORCH_VERSION}" "torchvision==${TORCHVISION_VERSION}"
 
 COPY backend /app/backend
 
@@ -35,7 +45,8 @@ ENV BACKEND_HOST=0.0.0.0 \
     BACKEND_PORT=8000 \
     DATABASE_PATH=/app/backend/database/app.db \
     DATA_DIR=/app/backend/data \
-    MODELS_DIR=/app/backend/models
+    MODELS_DIR=/app/backend/models \
+    DFINE_SOURCE_ROOT=/opt/dfine
 
 EXPOSE 8000
 

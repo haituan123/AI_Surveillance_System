@@ -17,11 +17,27 @@ services:
       GEMINI_FALLBACK_MODEL: "${GEMINI_FALLBACK_MODEL:-gemini-3.1-flash-lite}"
       GEMINI_TIMEOUT_SECONDS: "${GEMINI_TIMEOUT_SECONDS:-60}"
       VIDEO_QA_ANALYSIS_FPS: "${VIDEO_QA_ANALYSIS_FPS:-8}"
-      LIVE_QA_ANALYSIS_FPS: "${LIVE_QA_ANALYSIS_FPS:-2}"
+      LIVE_QA_ANALYSIS_FPS: "${LIVE_QA_ANALYSIS_FPS:-1}"
+      LIVE_OBJECT_DETECTION_FPS: "${LIVE_OBJECT_DETECTION_FPS:-4}"
+      LIVE_FACE_RECOGNITION_FPS: "${LIVE_FACE_RECOGNITION_FPS:-5}"
+      LIVE_YOLO_IMAGE_SIZE: "${LIVE_YOLO_IMAGE_SIZE:-416}"
+      LIVE_YOLO_HALF: "${LIVE_YOLO_HALF:-true}"
+      LIVE_FRAME_JPEG_QUALITY: "${LIVE_FRAME_JPEG_QUALITY:-85}"
+      HAZARD_DETECTION_ENABLED: "${HAZARD_DETECTION_ENABLED:-false}"
+      HAZARD_DEVICE: "${HAZARD_DEVICE:-auto}"
+      DFINE_ENABLED: "${DFINE_ENABLED:-true}"
+      DFINE_MODEL_PATH: "${DFINE_MODEL_PATH:-/app/backend/models/detection/dfine_s.pt}"
+      DFINE_DEVICE: "${DFINE_DEVICE:-auto}"
+      DFINE_CONFIDENCE: "${DFINE_CONFIDENCE:-0.25}"
+      WEAPON_DETECTION_THRESHOLD: "${WEAPON_DETECTION_THRESHOLD:-0.15}"
+      FIRE_SMOKE_MODEL_PATH: "${FIRE_SMOKE_MODEL_PATH:-/app/backend/models/hazard/fire_smoke.pt}"
+      EXPLOSION_MODEL_PATH: "${EXPLOSION_MODEL_PATH:-/app/backend/models/hazard/explosion.torchscript}"
     volumes:
       - backend_database:/app/backend/database
       - backend_data:/app/backend/data
       - backend_models:/app/backend/models
+      - "${HAZARD_MODEL_HOST_DIR:-./backend/models/hazard}:/app/backend/models/hazard"
+      - "${DFINE_MODEL_HOST_DIR:-./backend/models/detection}:/app/backend/models/detection:ro"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8000/health/readiness"]
       interval: 30s

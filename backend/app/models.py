@@ -36,6 +36,9 @@ class AlertType(StrEnum):
     KNIFE_THREAT = "knife_threat"
     WEAPON_DRAWN = "weapon_drawn"
     FIRE_SMOKE = "fire_smoke"
+    FIRE = "fire"
+    SMOKE = "smoke"
+    EXPLOSION = "explosion"
     THEFT = "theft"
     VIOLENCE = "violence"
 
@@ -47,6 +50,9 @@ class ThreatType(StrEnum):
     KNIFE_THREAT = "knife_threat"
     WEAPON_DRAWN = "weapon_drawn"
     FIRE_SMOKE = "fire_smoke"
+    FIRE = "fire"
+    SMOKE = "smoke"
+    EXPLOSION = "explosion"
     THEFT = "theft"
     VIOLENCE = "violence"
     FIGHTING = "fighting"
@@ -69,6 +75,9 @@ class SecurityEventType(StrEnum):
     WEAPON_PRESENT = "weapon_present"
     SHOOTING = "shooting"
     FIRE_SMOKE = "fire_smoke"
+    FIRE = "fire"
+    SMOKE = "smoke"
+    EXPLOSION = "explosion"
     FOOD_INTERACTION = "food_interaction"
 class QAQuestionType(StrEnum):
     IDENTITY = "identity"
@@ -137,6 +146,7 @@ class AlertRecord:
     camera_id: int
     detection_log_id: int | None
     member_id: int | None
+    security_event_id: int | None
     alert_type: AlertType
     message: str
     confidence: float | None

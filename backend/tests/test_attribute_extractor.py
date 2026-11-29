@@ -74,7 +74,21 @@ class ThreatDetectorTestCase(unittest.TestCase):
         self.assertEqual(len(objects), 2)
         threat_types = [t.threat_type for t in threats]
         self.assertIn(ThreatType.KNIFE_THREAT, threat_types)
-        self.assertIn(ThreatType.THEFT, threat_types)
+        self.assertIn(ThreatType.ROBBERY_BACKPACK, threat_types)
+        interaction = next(t for t in threats if t.threat_type == ThreatType.ROBBERY_BACKPACK)
+        self.assertEqual(interaction.metadata["semantic_level"], "possible_interaction")
+        self.assertNotIn(ThreatType.THEFT, threat_types)
+
+    def test_weapon_object_detection_does_not_claim_it_is_held_or_drawn(self):
+        detector = ThreatAndObjectDetector()
+        _, threats = detector.evaluate_detections([
+            {"label": "knife", "confidence": 0.91, "x1": 10, "y1": 10, "x2": 30, "y2": 40},
+            {"label": "pistol", "confidence": 0.93, "x1": 50, "y1": 10, "x2": 80, "y2": 35},
+        ])
+        self.assertEqual(len(threats), 2)
+        for threat in threats:
+            self.assertEqual(threat.metadata["semantic_level"], "presence")
+            self.assertIn("not verified", threat.description_en.lower())
 
     def test_low_confidence_weapon_proposal_is_retained(self):
         detector = ThreatAndObjectDetector()
@@ -87,6 +101,25 @@ class ThreatDetectorTestCase(unittest.TestCase):
 
         self.assertEqual([item.label for item in objects], ["knife"])
         self.assertEqual(threats[0].threat_type, ThreatType.KNIFE_THREAT)
+
+    def test_invalid_detection_values_are_discarded_before_bbox_construction(self):
+        detector = ThreatAndObjectDetector()
+        raw_dets = [
+            {"label": "knife", "confidence": float("nan"), "x1": 1, "y1": 1, "x2": 5, "y2": 5},
+            {"label": "gun", "confidence": 0.9, "x1": 5, "y1": 5, "x2": 2, "y2": 2},
+            {"label": "knife", "confidence": 0.18, "x1": 1, "y1": 1, "x2": 5, "y2": 5},
+        ]
+
+        objects, threats = detector.evaluate_detections(raw_dets)
+
+        self.assertEqual([item.label for item in objects], ["knife"])
+        self.assertEqual(len(threats), 1)
+
+    def test_invalid_confidence_thresholds_are_rejected(self):
+        with self.assertRaises(ValueError):
+            ThreatAndObjectDetector(confidence_threshold=float("nan"))
+        with self.assertRaises(ValueError):
+            ThreatAndObjectDetector(weapon_confidence_threshold=1.1)
 
     def test_visual_flame_detection_fallback(self):
         detector = ThreatAndObjectDetector()
@@ -126,6 +159,8 @@ class ThreatDetectorTestCase(unittest.TestCase):
         threat_types = [t.threat_type for t in threats]
         self.assertIn(ThreatType.WEAPON_DRAWN, threat_types)
         self.assertIn(ThreatType.ROBBERY_PHONE, threat_types)
+        phone_interaction = next(t for t in threats if t.threat_type == ThreatType.ROBBERY_PHONE)
+        self.assertEqual(phone_interaction.metadata["event_semantics"], "possible_interaction")
 
     def test_detect_hat_and_food_items(self):
         detector = ThreatAndObjectDetector()
@@ -135,7 +170,7 @@ class ThreatDetectorTestCase(unittest.TestCase):
             {"label": "cup", "confidence": 0.78, "x1": 110, "y1": 110, "x2": 130, "y2": 130},
             {"label": "glasses", "confidence": 0.81, "x1": 20, "y1": 15, "x2": 35, "y2": 25},
         ]
-        objects, threats = detector.evaluate_detections(raw_dets)
+        objects, _threats = detector.evaluate_detections(raw_dets)
         self.assertEqual(len(objects), 4)
         labels = [o.label for o in objects]
         self.assertIn("hat", labels)

@@ -14,10 +14,13 @@ from backend.ai.threat_detector import (
     ThreatAndObjectDetector,
     ThreatEvent,
 )
-from backend.app.config import SNAPSHOTS_DIR, serialize_storage_path
+from backend.app.config import (
+    HAZARD_DETECTION_ENABLED,
+    SNAPSHOTS_DIR,
+    serialize_storage_path,
+)
 from backend.app.models import EntityType, ThreatType
 from backend.services.security_event_aggregator import SecurityEventAggregator
-
 
 PERSON_ACCESSORY_LABELS = {
     "backpack",
@@ -69,6 +72,7 @@ class FrameIndexerService:
         frame_number: int,
         analysis: FrameAnalysis,
         raw_object_detections: list[dict[str, Any]] | None = None,
+        raw_object_detections_tracked: bool = False,
         scene_caption_en: str | None = None,
     ) -> int:
         """Indexes one frame, its people, objects, and any detected threats."""
@@ -440,6 +444,7 @@ class FrameIndexerService:
                 self.connection,
                 session_or_video_id=session_or_video_id,
                 min_confirmations=1,
+                hazard_min_confirmations=(1 if HAZARD_DETECTION_ENABLED else 2),
             )
         return self._aggregators[session_or_video_id]
 

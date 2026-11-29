@@ -1,6 +1,6 @@
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -8,7 +8,6 @@ import cv2
 import numpy as np
 
 from backend.ai.contracts import FrameAnalysis, TrackAnalysis
-from backend.ai.threat_detector import ThreatAndObjectDetector
 from backend.app.config import (
     ALERT_COOLDOWN_SECONDS,
     RESTRICTED_ZONE_ALERT_COOLDOWN_SECONDS,
@@ -94,6 +93,7 @@ class LiveEventRecorder:
     ) -> list[PersistedAlertEvent]:
         pending_logs: list[TrackAnalysis] = []
         pending_alerts: list[tuple[TrackAnalysis, AlertType, str]] = []
+        pending_zone_alerts: list[tuple[int, int, float]] = []
         stale_track_ids = [
             track_id
             for track_id, state in self._track_states.items()
@@ -128,8 +128,15 @@ class LiveEventRecorder:
                 continue
 
             if track.status is DetectionStatus.UNKNOWN:
-                state.unknown_streak += 1
-                if state.unknown_streak < self.unknown_confirmation_frames:
+                if track.face_observation_fresh:
+                    state.unknown_streak += 1
+                if (
+                    state.unknown_streak < self.unknown_confirmation_frames
+                    or (
+                        not state.unknown_alert_recorded
+                        and not track.face_observation_fresh
+                    )
+                ):
                     state.zone_dwell = None
                     continue
                 if state.unknown_alert_recorded:
@@ -139,6 +146,7 @@ class LiveEventRecorder:
                         state,
                         pending_logs,
                         pending_alerts,
+                        pending_zone_alerts,
                     )
                     continue
                 if self._unknown_alert_due(state, analysis.timestamp_seconds):
@@ -156,6 +164,7 @@ class LiveEventRecorder:
                     state,
                     pending_logs,
                     pending_alerts,
+                    pending_zone_alerts,
                 )
             else:
                 state.zone_dwell = None
@@ -171,7 +180,7 @@ class LiveEventRecorder:
             )
 
         persisted_alerts: list[PersistedAlertEvent] = []
-        detected_at = datetime.now(timezone.utc).isoformat()
+        detected_at = datetime.now(UTC).isoformat()
         try:
             for track in pending_logs:
                 track_alerts = [
@@ -246,6 +255,16 @@ class LiveEventRecorder:
             if AlertType.UNKNOWN_PERSON in track_alert_types:
                 state.last_alert_at = analysis.timestamp_seconds
                 state.unknown_alert_recorded = True
+        for track_id, zone_id, alert_timestamp in pending_zone_alerts:
+            state = self._track_states.get(track_id)
+            dwell = (
+                state.zone_dwell.get(zone_id)
+                if state is not None and state.zone_dwell is not None
+                else None
+            )
+            if dwell is not None:
+                dwell.last_alert_at = alert_timestamp
+                dwell.alert_recorded = True
         return persisted_alerts
 
     def _insert_detection_log(
@@ -299,6 +318,7 @@ class LiveEventRecorder:
         state: _TrackEventState,
         pending_logs: list[TrackAnalysis],
         pending_alerts: list[tuple[TrackAnalysis, AlertType, str]],
+        pending_zone_alerts: list[tuple[int, int, float]],
     ) -> None:
         if not self.restricted_zones:
             return
@@ -347,8 +367,7 @@ class LiveEventRecorder:
                     msg,
                 )
             )
-            dwell.last_alert_at = timestamp
-            dwell.alert_recorded = True
+            pending_zone_alerts.append((track.track_id, zone.id, timestamp))
 
         for zone_id in list(state.zone_dwell):
             if zone_id not in active_zone_ids:
@@ -395,7 +414,7 @@ class LiveEventRecorder:
         if not content:
             raise ValueError("Annotated snapshot cannot be empty")
         self.snapshots_dir.mkdir(parents=True, exist_ok=True)
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
         filename = (
             f"session_{self.session_id}_frame_{analysis.frame_index}_"
             f"{timestamp}_{uuid4().hex}.jpg"
