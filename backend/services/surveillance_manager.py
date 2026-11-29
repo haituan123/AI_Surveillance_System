@@ -2,6 +2,7 @@ import logging
 import sqlite3
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -605,6 +606,9 @@ class LiveSurveillanceManager:
         hazard_event_service = None
         restricted_zones: list[RestrictedZone] = []
         started = time.perf_counter()
+        fps_sample_times: deque[float] = deque(maxlen=10)
+        first_frame_completed_at: float | None = None
+        last_frame_completed_at: float | None = None
         error_message = None
         capability_warning = None
         final_state = LiveSurveillanceState.STOPPED
@@ -1031,10 +1035,20 @@ class LiveSurveillanceManager:
                 capability_warning = _capability_warning(capabilities)
 
                 frame_index += 1
-                current_elapsed = max(time.perf_counter() - started, 1e-9)
+                completed_at = time.perf_counter()
+                if first_frame_completed_at is None:
+                    first_frame_completed_at = completed_at
+                last_frame_completed_at = completed_at
+                fps_sample_times.append(completed_at)
+                rolling_fps = (
+                    (len(fps_sample_times) - 1)
+                    / max(fps_sample_times[-1] - fps_sample_times[0], 1e-9)
+                    if len(fps_sample_times) >= 2
+                    else 0.0
+                )
                 with self._lock:
                     self._frames_processed = frame_index
-                    self._fps = frame_index / current_elapsed
+                    self._fps = rolling_fps
                     self._latest_analysis = analysis
                     self._latest_frame_jpeg = encoded_bytes
                     self._member_names = dict(runtime.member_names)
@@ -1080,7 +1094,6 @@ class LiveSurveillanceManager:
             if hazard_pipeline is not None:
                 hazard_pipeline.reset()
 
-            elapsed = max(time.perf_counter() - started, 1e-9)
             status_error_message = "; ".join(
                 message
                 for message in (error_message, capability_warning)
@@ -1088,7 +1101,14 @@ class LiveSurveillanceManager:
             ) or None
             with self._lock:
                 frames_processed = self._frames_processed
-                average_fps = frames_processed / elapsed
+                average_fps = (
+                    (frames_processed - 1)
+                    / max(last_frame_completed_at - first_frame_completed_at, 1e-9)
+                    if frames_processed >= 2
+                    and first_frame_completed_at is not None
+                    and last_frame_completed_at is not None
+                    else 0.0
+                )
                 self._fps = average_fps
                 self._state = final_state
                 self._error_message = status_error_message

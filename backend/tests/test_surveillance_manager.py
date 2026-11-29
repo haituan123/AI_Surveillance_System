@@ -207,6 +207,44 @@ class LiveSurveillanceManagerTestCase(unittest.TestCase):
         self.assertEqual(log_count, 1)
         self.assertEqual(alert_count, 0)
 
+    def test_live_fps_excludes_model_initialization_warmup(self):
+        class SlowLoopingCapture(LoopingCapture):
+            def read(self):
+                time.sleep(0.02)
+                return self.opened, self.frame.copy()
+
+        def slow_runtime_factory(connection):
+            time.sleep(0.5)
+            return AnalysisRuntime(
+                engine=FakeAnalysisEngine(),
+                member_names={1: "Known Member"},
+            )
+
+        manager = LiveSurveillanceManager(
+            connection_factory=self.connection_factory,
+            capture_factory=lambda source: SlowLoopingCapture(source),
+            runtime_factory=slow_runtime_factory,
+            live_qa_analysis_fps=0,
+            stop_timeout_seconds=1,
+        )
+        self.addCleanup(manager.shutdown)
+
+        manager.start(self.camera_id)
+        self.wait_for(lambda: manager.status().frames_processed >= 4, timeout=1.5)
+        running_fps = manager.status().fps
+        stopped = manager.stop()
+
+        self.assertGreater(running_fps, 10.0)
+        self.assertGreater(stopped.fps, 10.0)
+
+        connection = self.connection_factory()
+        session = connection.execute(
+            "SELECT average_fps FROM surveillance_sessions WHERE id = ?",
+            (stopped.session_id,),
+        ).fetchone()
+        connection.close()
+        self.assertGreater(session["average_fps"], 10.0)
+
     def test_live_frame_is_jpeg_encoded_once_at_configured_quality(self):
         manager = LiveSurveillanceManager(
             connection_factory=self.connection_factory,
