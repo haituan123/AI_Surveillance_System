@@ -709,6 +709,93 @@ class LiveSurveillanceManagerTestCase(unittest.TestCase):
             {"image_size": 384, "half": False},
         )
 
+    def test_gpu_cpu_fallback_warning_is_emitted_when_profiler_is_disabled(self):
+        manager = LiveSurveillanceManager(
+            connection_factory=self.connection_factory,
+            capture_factory=lambda source: LoopingCapture(source),
+            runtime_factory=lambda connection: AnalysisRuntime(
+                engine=FakeAnalysisEngine(),
+                member_names={},
+            ),
+            live_qa_analysis_fps=0,
+            live_object_detection_fps=0,
+            stop_timeout_seconds=1,
+        )
+        self.addCleanup(manager.shutdown)
+        diagnostics = {
+            "nvidia_gpu_names": ["NVIDIA GeForce GTX 1650"],
+            "yolo_actual_device": "cpu",
+            "yolo_fallback_actual_device": "not_loaded",
+            "insightface_actual_providers": {
+                "detection": ["CPUExecutionProvider"],
+                "recognition": ["CPUExecutionProvider"],
+            },
+        }
+
+        with (
+            patch.dict("os.environ", {"LIVE_PIPELINE_PROFILE": "0"}),
+            patch(
+                "backend.services.surveillance_manager."
+                "collect_live_runtime_diagnostics",
+                return_value=diagnostics,
+            ) as collect_diagnostics,
+            patch("backend.services.surveillance_manager.logger.warning") as warning,
+            patch("backend.services.surveillance_manager.DFINE_ENABLED", False),
+            patch(
+                "backend.services.surveillance_manager.HAZARD_DETECTION_ENABLED",
+                False,
+            ),
+        ):
+            manager.start(self.camera_id)
+            self.wait_for(lambda: manager.status().frames_processed >= 2)
+            stopped = manager.stop()
+
+        self.assertEqual(stopped.state, LiveSurveillanceState.STOPPED)
+        collect_diagnostics.assert_called_once()
+        self.assertTrue(
+            any(
+                call.args and "NVIDIA GPU detected" in " ".join(map(str, call.args))
+                for call in warning.call_args_list
+            )
+        )
+
+    def test_live_pipeline_runtime_diagnostic_failure_does_not_fail_session(self):
+        class ProfiledEngine(FakeAnalysisEngine):
+            def configure_timing_callback(self, callback):
+                self.timing_callback = callback
+
+        manager = LiveSurveillanceManager(
+            connection_factory=self.connection_factory,
+            capture_factory=lambda source: LoopingCapture(source),
+            runtime_factory=lambda connection: AnalysisRuntime(
+                engine=ProfiledEngine(),
+                member_names={},
+            ),
+            live_qa_analysis_fps=0,
+            live_object_detection_fps=0,
+            stop_timeout_seconds=1,
+        )
+        self.addCleanup(manager.shutdown)
+
+        with (
+            patch.dict("os.environ", {"LIVE_PIPELINE_PROFILE": "1"}),
+            patch(
+                "backend.services.surveillance_manager.collect_live_runtime_diagnostics",
+                side_effect=Exception("unexpected provider failure"),
+            ),
+            patch("backend.services.surveillance_manager.DFINE_ENABLED", False),
+            patch(
+                "backend.services.surveillance_manager.HAZARD_DETECTION_ENABLED",
+                False,
+            ),
+        ):
+            manager.start(self.camera_id)
+            self.wait_for(lambda: manager.status().frames_processed >= 2)
+            stopped = manager.stop()
+
+        self.assertEqual(stopped.state, LiveSurveillanceState.STOPPED)
+        self.assertNotIn("unexpected provider failure", stopped.error_message or "")
+
     def test_object_detector_inference_failure_degrades_without_failing_session(self):
         class FailingObjectDetector:
             def __init__(self):

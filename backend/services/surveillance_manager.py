@@ -1,4 +1,5 @@
 import logging
+import os
 import sqlite3
 import threading
 import time
@@ -42,6 +43,11 @@ from backend.services.gallery_service import (
 )
 from backend.services.hazard_event_service import HazardEventService
 from backend.services.live_event_service import LiveEventRecorder
+from backend.services.live_pipeline_profiler import (
+    LivePipelineProfiler as _LivePipelineProfiler,
+    build_gpu_runtime_warnings,
+    collect_live_runtime_diagnostics,
+)
 from backend.services.zone_service import RestrictedZone, ZoneService
 
 logger = logging.getLogger(__name__)
@@ -606,6 +612,16 @@ class LiveSurveillanceManager:
         hazard_event_service = None
         restricted_zones: list[RestrictedZone] = []
         started = time.perf_counter()
+        profiler = _LivePipelineProfiler(
+            enabled=os.getenv("LIVE_PIPELINE_PROFILE", "0").strip().lower()
+            in {"1", "true", "yes", "on"},
+            logger=logger,
+        )
+        runtime_diagnostics_logged = False
+        face_runtime_diagnostics_logged = False
+        fallback_runtime_diagnostics_logged = False
+        runtime_diagnostics_count = 0
+        gpu_runtime_warnings_logged: set[str] = set()
         fps_sample_times: deque[float] = deque(maxlen=10)
         first_frame_completed_at: float | None = None
         last_frame_completed_at: float | None = None
@@ -1033,6 +1049,48 @@ class LiveSurveillanceManager:
                     enable_flame_fallback=enable_flame_fallback,
                 )
                 capability_warning = _capability_warning(capabilities)
+                should_collect_runtime_diagnostics = (
+                    not runtime_diagnostics_logged
+                    or (bool(analysis.tracks) and not face_runtime_diagnostics_logged)
+                    or (
+                        fallback_detector is not None
+                        and not fallback_runtime_diagnostics_logged
+                    )
+                )
+                if should_collect_runtime_diagnostics:
+                    diagnostics_started_at = time.perf_counter()
+                    try:
+                        diagnostics = collect_live_runtime_diagnostics(
+                            runtime,
+                            object_detector,
+                            fallback_detector,
+                        )
+                        for warning_message in build_gpu_runtime_warnings(diagnostics):
+                            if warning_message not in gpu_runtime_warnings_logged:
+                                logger.warning("%s", warning_message)
+                                gpu_runtime_warnings_logged.add(warning_message)
+                        if profiler.enabled:
+                            profiler.set_metadata(
+                                f"runtime_{runtime_diagnostics_count}",
+                                diagnostics,
+                            )
+                        runtime_diagnostics_count += 1
+                    except Exception as exc:  # noqa: BLE001 - diagnostics are fail-open
+                        if profiler.enabled:
+                            profiler.set_metadata(
+                                f"runtime_diagnostics_error_{runtime_diagnostics_count}",
+                                f"{type(exc).__name__}: {exc}",
+                            )
+                    finally:
+                        profiler.record(
+                            "runtime_diagnostics",
+                            time.perf_counter() - diagnostics_started_at,
+                        )
+                    runtime_diagnostics_logged = True
+                    if analysis.tracks:
+                        face_runtime_diagnostics_logged = True
+                    if fallback_detector is not None:
+                        fallback_runtime_diagnostics_logged = True
 
                 frame_index += 1
                 completed_at = time.perf_counter()
@@ -1093,6 +1151,8 @@ class LiveSurveillanceManager:
                         error_message = f"Hazard cleanup failed: {exc}"
             if hazard_pipeline is not None:
                 hazard_pipeline.reset()
+            if profiler.enabled:
+                profiler.report(force=True)
 
             status_error_message = "; ".join(
                 message
