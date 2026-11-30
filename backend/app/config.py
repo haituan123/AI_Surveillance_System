@@ -4,6 +4,27 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parents[1]
 
 
+def _load_env_file() -> None:
+    for env_path in [BASE_DIR / ".env", BASE_DIR.parent / ".env"]:
+        if env_path.exists():
+            try:
+                with open(env_path, "r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if line and not line.startswith("#") and "=" in line:
+                            key, val = line.split("=", 1)
+                            key = key.strip()
+                            val = val.strip().strip("'\"")
+                            if key and key not in os.environ:
+                                os.environ[key] = val
+            except Exception:
+                pass
+
+
+_load_env_file()
+os.environ.setdefault("YOLO_CONFIG_DIR", str(BASE_DIR.parent / "Ultralytics"))
+
+
 def _path_setting(name: str, default: Path) -> Path:
     configured = os.getenv(name)
     if not configured:
@@ -32,6 +53,15 @@ CORS_ORIGINS = [
     if origin.strip()
 ]
 
+# Google Gemini API Settings for Video QA
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
+GEMINI_FALLBACK_MODEL = os.getenv(
+    "GEMINI_FALLBACK_MODEL",
+    "gemini-3.1-flash-lite",
+)
+GEMINI_TIMEOUT_SECONDS = _float_setting("GEMINI_TIMEOUT_SECONDS", 60.0)
+
 DATA_DIR = _path_setting("DATA_DIR", BASE_DIR / "data")
 DATABASE_PATH = _path_setting("DATABASE_PATH", BASE_DIR / "database" / "app.db")
 DATABASE_DIR = DATABASE_PATH.parent
@@ -47,6 +77,7 @@ SNAPSHOTS_DIR = _path_setting(
     "SNAPSHOTS_DIR",
     DATA_DIR / "snapshots",
 )
+QA_SNAPSHOTS_DIR = SNAPSHOTS_DIR / "qa"
 TEST_VIDEOS_DIR = _path_setting(
     "TEST_VIDEOS_DIR",
     DATA_DIR / "test_videos",
@@ -115,9 +146,21 @@ VIDEO_ANALYSIS_STOP_TIMEOUT_SECONDS = _float_setting(
     "VIDEO_ANALYSIS_STOP_TIMEOUT_SECONDS",
     5.0,
 )
+QA_VIDEO_INDEX_STOP_TIMEOUT_SECONDS = _float_setting(
+    "QA_VIDEO_INDEX_STOP_TIMEOUT_SECONDS",
+    5.0,
+)
 VIDEO_ANALYSIS_MAX_EVENTS = _int_setting(
     "VIDEO_ANALYSIS_MAX_EVENTS",
     0,
+)
+VIDEO_QA_ANALYSIS_FPS = _float_setting(
+    "VIDEO_QA_ANALYSIS_FPS",
+    8.0,
+)
+LIVE_QA_ANALYSIS_FPS = _float_setting(
+    "LIVE_QA_ANALYSIS_FPS",
+    2.0,
 )
 ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
 
@@ -126,6 +169,7 @@ RUNTIME_DIRECTORIES = (
     KNOWN_FACES_DIR,
     EMBEDDINGS_DIR,
     SNAPSHOTS_DIR,
+    QA_SNAPSHOTS_DIR,
     TEST_VIDEOS_DIR,
     TEMP_UPLOADS_DIR,
     MODELS_DIR,

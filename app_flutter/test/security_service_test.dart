@@ -63,6 +63,43 @@ void main() {
     expect(results.events.single.memberName, 'Tuan');
   });
 
+  test('temporary video results parse knife evidence metadata', () async {
+    final client = MockClient(
+      (request) async => http.Response(
+        '{"job_id":"job-knife","filename":"knife.mp4","state":"completed",'
+        '"persistent":false,"summary":{"total_frames":5,'
+        '"duration_seconds":1.0,"average_processing_fps":5.0,'
+        '"known_events":0,"unknown_events":0,"threat_events":1,'
+        '"events_truncated":false},'
+        '"events":[{"event_id":"event-1","frame_index":3,'
+        '"timestamp_seconds":0.6,"track_id":null,"status":null,'
+        '"member_id":null,"member_name":null,"similarity":null,'
+        '"event_type":"knife_threat","detected_label":"knife",'
+        '"confidence":0.91,"bounding_box":[2,3,8,12],'
+        '"description":"Person detected holding a knife",'
+        '"is_threat":true,'
+        '"snapshot_url":"/video-analysis/job-knife/events/event-1/snapshot"}],'
+        '"error_message":null}',
+        200,
+      ),
+    );
+    final service = SecurityService(
+      client: client,
+      baseUrl: 'http://backend.test',
+    );
+
+    final results = await service.videoResults('job-knife');
+    final event = results.events.single;
+
+    expect(results.threatEvents, 1);
+    expect(event.isThreat, isTrue);
+    expect(event.eventType, 'knife_threat');
+    expect(event.detectedLabel, 'knife');
+    expect(event.confidence, 0.91);
+    expect(event.boundingBox, [2, 3, 8, 12]);
+    expect(event.snapshotUrl, contains('/events/event-1/snapshot'));
+  });
+
   test('latest analysis preserves backend track ids', () async {
     final client = MockClient(
       (request) async => http.Response(
@@ -232,6 +269,36 @@ void main() {
     expect(logs.single.trackId, 4);
     expect(logs.single.status, 'unknown');
     expect(alerts.single.detectionLogId, 11);
+  });
+
+  test('parses indexed security events for the unified logs view', () async {
+    final client = MockClient(
+      (request) async => http.Response(
+        '[{"id":21,"source_id":"qa-fight","source_type":"qa_video",'
+        '"source_name":"fight.mp4","camera_name":null,'
+        '"event_type":"fighting","start_timestamp":2.5,'
+        '"end_timestamp":4.0,"confidence":0.87,'
+        '"detected_label":"person","actor_track_ids":[3,8],'
+        '"snapshot_url":"/logs/security-events/21/snapshot",'
+        '"status":"open","created_at":"2026-11-18T08:00:00Z"}]',
+        200,
+      ),
+    );
+    final service = SecurityService(
+      client: client,
+      baseUrl: 'http://backend.test',
+    );
+
+    final events = await service.listSecurityEvents();
+
+    expect(events.single.sourceName, 'fight.mp4');
+    expect(events.single.eventType, 'fighting');
+    expect(events.single.actorTrackIds, [3, 8]);
+    expect(events.single.confidence, 0.87);
+    expect(
+      events.single.snapshotUrl,
+      '/logs/security-events/21/snapshot',
+    );
   });
 
   test('delete helpers call persistent delete endpoints', () async {

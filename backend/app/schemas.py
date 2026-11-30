@@ -146,14 +146,21 @@ class VideoAnalysisStatus(BaseModel):
 
 
 class TemporaryVideoEvent(BaseModel):
+    event_id: str | None = None
     frame_index: int
     timestamp_seconds: float
-    track_id: int
-    status: DetectionStatus
+    track_id: int | None
+    status: DetectionStatus | None
     member_id: int | None
     member_name: str | None
     similarity: float | None
     event_type: str
+    detected_label: str | None = None
+    confidence: float | None = None
+    bounding_box: list[int] | None = None
+    description: str | None = None
+    is_threat: bool = False
+    snapshot_url: str | None = None
 
 
 class VideoAnalysisSummary(BaseModel):
@@ -162,6 +169,7 @@ class VideoAnalysisSummary(BaseModel):
     average_processing_fps: float
     known_events: int
     unknown_events: int
+    threat_events: int = 0
     events_truncated: bool
 
 
@@ -195,6 +203,23 @@ class DetectionLog(BaseModel):
 class DetectionLogView(DetectionLog):
     member_name: str | None
     camera_name: str
+
+
+class SecurityEventView(BaseModel):
+    id: int
+    source_id: str
+    source_type: str
+    source_name: str
+    camera_name: str | None = None
+    event_type: str
+    start_timestamp: float
+    end_timestamp: float
+    confidence: float
+    detected_label: str | None = None
+    actor_track_ids: list[int] = Field(default_factory=list)
+    snapshot_url: str | None = None
+    status: str
+    created_at: str
 
 
 class DeleteLogResponse(BaseModel):
@@ -274,3 +299,73 @@ class Zone(BaseModel):
     is_active: bool
     created_at: str
     updated_at: str
+
+
+# ==================== QA QUESTION ANSWERING SCHEMAS ====================
+class QAConversationCreate(BaseModel):
+    title: str = Field(default="Phiên hỏi đáp an ninh", max_length=200)
+
+
+class QAConversation(BaseModel):
+    id: int
+    title: str
+    created_at: str
+    message_count: int = 0
+
+
+class QAAskRequest(BaseModel):
+    question: str = Field(min_length=2, max_length=2000)
+    conversation_id: int | None = None
+    camera_id: int | None = None
+    session_or_video_id: str | None = None
+    session_or_video_ids: list[str] | None = Field(default=None, max_length=20)
+    response_language: str = Field(default="vi", pattern="^(vi|en)$")
+
+
+class QAEvidence(BaseModel):
+    id: int
+    message_id: int
+    frame_id: int | None = None
+    start_timestamp: float
+    end_timestamp: float
+    snapshot_path: str
+    highlight_bbox: list[int] | None = None
+    explanation: str | None = None
+    event_type: str | None = None
+    detected_label: str | None = None
+    confidence: float | None = None
+    source_video_id: str | None = None
+
+
+class QAMessage(BaseModel):
+    id: int
+    conversation_id: int
+    user_query_vi: str
+    translated_query_en: str
+    reasoning_en: str | None = None
+    response_vi: str
+    question_type: str
+    created_at: str
+    evidences: list[QAEvidence] = []
+
+
+class QAConversationDetail(BaseModel):
+    conversation: QAConversation
+    messages: list[QAMessage]
+    uploaded_videos: list["QAUploadedVideo"] = []
+
+
+class QAUploadedVideo(BaseModel):
+    id: int
+    conversation_id: int
+    video_id: str
+    filename: str
+    status: str
+    processed_frames: int = 0
+    indexed_frames: int = 0
+    total_frames: int | None = None
+    source_fps: float | None = None
+    analysis_fps: float | None = None
+    error_message: str | None = None
+    created_at: str
+    completed_at: str | None = None

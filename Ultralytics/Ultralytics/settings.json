@@ -1,0 +1,21 @@
+{
+  "settings_version": "0.0.6",
+  "datasets_dir": "D:\\Code\\AI_Surveillance_System\\datasets",
+  "weights_dir": "weights",
+  "runs_dir": "runs",
+  "uuid": "72173cf4d0c0bd134cdb90f462b659691734a9f58c80a8f713ad051cbb756392",
+  "sync": true,
+  "api_key": "",
+  "openai_api_key": "",
+  "clearml": true,
+  "comet": true,
+  "dvc": true,
+  "hub": true,
+  "mlflow": true,
+  "neptune": true,
+  "raytune": true,
+  "tensorboard": false,
+  "wandb": false,
+  "vscode_msg": true,
+  "openvino_msg": true
+}

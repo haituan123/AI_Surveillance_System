@@ -24,10 +24,21 @@ The Dashboard and Logs pages show persistent live-mode data only. This makes it
 clear that uploaded-video results are presentation-time results rather than
 surveillance records.
 
+The **Video Q&A** page maintains separate conversations, uploads and indexes
+footage, and displays answers with supporting frame evidence. Answer generation
+requires `GEMINI_API_KEY` in the backend environment.
+
 See the root `README.md` for full Windows/macOS setup, backend setup, model
 download, and run instructions.
 
-Quick run after the backend is already running:
+On Windows, the root project provides a one-command native launcher after
+running `scripts\setup.ps1` once:
+
+```powershell
+.\scripts\start_windows.ps1
+```
+
+Quick run from this directory after the backend is already running:
 
 ```bash
 flutter pub get

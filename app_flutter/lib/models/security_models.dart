@@ -215,26 +215,49 @@ class TemporaryVideoEventModel {
     required this.timestampSeconds,
     required this.status,
     required this.eventType,
+    this.eventId,
     this.memberName,
     this.similarity,
+    this.detectedLabel,
+    this.confidence,
+    this.boundingBox,
+    this.description,
+    this.isThreat = false,
+    this.snapshotUrl,
   });
 
   factory TemporaryVideoEventModel.fromJson(Map<String, dynamic> json) =>
       TemporaryVideoEventModel(
         frameIndex: json['frame_index'] as int,
         timestampSeconds: (json['timestamp_seconds'] as num).toDouble(),
-        status: json['status'] as String,
+        status: json['status'] as String?,
         eventType: json['event_type'] as String,
+        eventId: json['event_id'] as String?,
         memberName: json['member_name'] as String?,
         similarity: (json['similarity'] as num?)?.toDouble(),
+        detectedLabel: json['detected_label'] as String?,
+        confidence: (json['confidence'] as num?)?.toDouble(),
+        boundingBox: (json['bounding_box'] as List<dynamic>?)
+            ?.map((value) => (value as num).toInt())
+            .toList(),
+        description: json['description'] as String?,
+        isThreat: json['is_threat'] as bool? ?? false,
+        snapshotUrl: json['snapshot_url'] as String?,
       );
 
   final int frameIndex;
   final double timestampSeconds;
-  final String status;
+  final String? status;
   final String eventType;
+  final String? eventId;
   final String? memberName;
   final double? similarity;
+  final String? detectedLabel;
+  final double? confidence;
+  final List<int>? boundingBox;
+  final String? description;
+  final bool isThreat;
+  final String? snapshotUrl;
 }
 
 class VideoAnalysisResultsModel {
@@ -243,6 +266,7 @@ class VideoAnalysisResultsModel {
     required this.persistent,
     required this.knownEvents,
     required this.unknownEvents,
+    required this.threatEvents,
     required this.events,
   });
 
@@ -253,6 +277,7 @@ class VideoAnalysisResultsModel {
       persistent: json['persistent'] as bool,
       knownEvents: summary['known_events'] as int,
       unknownEvents: summary['unknown_events'] as int,
+      threatEvents: summary['threat_events'] as int? ?? 0,
       events: (json['events'] as List<dynamic>)
           .map(
             (item) =>
@@ -266,6 +291,7 @@ class VideoAnalysisResultsModel {
   final bool persistent;
   final int knownEvents;
   final int unknownEvents;
+  final int threatEvents;
   final List<TemporaryVideoEventModel> events;
 }
 
@@ -303,6 +329,72 @@ class DetectionLogModel {
   final String detectedAt;
 }
 
+class SecurityEventModel {
+  const SecurityEventModel({
+    required this.id,
+    required this.sourceId,
+    required this.sourceType,
+    required this.sourceName,
+    required this.eventType,
+    required this.startTimestamp,
+    required this.endTimestamp,
+    required this.confidence,
+    required this.status,
+    required this.createdAt,
+    this.cameraName,
+    this.detectedLabel,
+    this.actorTrackIds = const [],
+    this.snapshotUrl,
+  });
+
+  factory SecurityEventModel.fromJson(Map<String, dynamic> json) =>
+      SecurityEventModel(
+        id: json['id'] as int,
+        sourceId: json['source_id'] as String,
+        sourceType: json['source_type'] as String,
+        sourceName: json['source_name'] as String,
+        cameraName: json['camera_name'] as String?,
+        eventType: json['event_type'] as String,
+        startTimestamp: (json['start_timestamp'] as num).toDouble(),
+        endTimestamp: (json['end_timestamp'] as num).toDouble(),
+        confidence: (json['confidence'] as num).toDouble(),
+        detectedLabel: json['detected_label'] as String?,
+        actorTrackIds: (json['actor_track_ids'] as List<dynamic>? ?? const [])
+            .map((value) => (value as num).toInt())
+            .toList(),
+        snapshotUrl: json['snapshot_url'] as String?,
+        status: json['status'] as String,
+        createdAt: json['created_at'] as String,
+      );
+
+  final int id;
+  final String sourceId;
+  final String sourceType;
+  final String sourceName;
+  final String? cameraName;
+  final String eventType;
+  final double startTimestamp;
+  final double endTimestamp;
+  final double confidence;
+  final String? detectedLabel;
+  final List<int> actorTrackIds;
+  final String? snapshotUrl;
+  final String status;
+  final String createdAt;
+}
+
+enum AlertCategory {
+  unknownPerson,
+  restrictedArea,
+  loitering,
+  knifeThreat,
+  weaponDrawn,
+  fireSmoke,
+  theft,
+  violence,
+  general,
+}
+
 class AlertModel {
   const AlertModel({
     required this.id,
@@ -334,4 +426,50 @@ class AlertModel {
   final bool isRead;
   final String createdAt;
   final String? snapshotUrl;
+
+  AlertCategory get category {
+    switch (alertType) {
+      case 'unknown_person':
+        return AlertCategory.unknownPerson;
+      case 'restricted_area':
+        return AlertCategory.restrictedArea;
+      case 'loitering':
+        return AlertCategory.loitering;
+      case 'knife_threat':
+        return AlertCategory.knifeThreat;
+      case 'weapon_drawn':
+        return AlertCategory.weaponDrawn;
+      case 'fire_smoke':
+        return AlertCategory.fireSmoke;
+      case 'theft':
+        return AlertCategory.theft;
+      case 'violence':
+        return AlertCategory.violence;
+      default:
+        return AlertCategory.general;
+    }
+  }
+
+  String get categoryTitle {
+    switch (category) {
+      case AlertCategory.unknownPerson:
+        return 'Người lạ';
+      case AlertCategory.restrictedArea:
+        return 'Vùng cấm';
+      case AlertCategory.loitering:
+        return 'Lảng vảng';
+      case AlertCategory.knifeThreat:
+        return 'Cầm dao / Vũ khí nhọn';
+      case AlertCategory.weaponDrawn:
+        return 'Vũ khí nguy hiểm';
+      case AlertCategory.fireSmoke:
+        return 'Cháy nổ / Khói';
+      case AlertCategory.theft:
+        return 'Lấy trộm đồ vật';
+      case AlertCategory.violence:
+        return 'Hành vi bạo lực';
+      case AlertCategory.general:
+        return 'Cảnh báo an ninh';
+    }
+  }
 }

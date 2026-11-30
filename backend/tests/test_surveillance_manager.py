@@ -68,6 +68,23 @@ class LoopingCapture:
         self.released = True
 
 
+class FakeFrameIndexer:
+    def __init__(self):
+        self.calls = []
+        self.flushed = []
+        self.reset_called = False
+
+    def index_frame(self, frame, **kwargs):
+        self.calls.append(kwargs)
+        return len(self.calls)
+
+    def flush(self, source_id=None):
+        self.flushed.append(source_id)
+
+    def reset(self):
+        self.reset_called = True
+
+
 class LiveSurveillanceManagerTestCase(unittest.TestCase):
     def setUp(self):
         self.temporary_directory = tempfile.TemporaryDirectory()
@@ -116,6 +133,7 @@ class LiveSurveillanceManagerTestCase(unittest.TestCase):
                 engine=self.engine,
                 member_names={1: "Known Member"},
             ),
+            live_qa_analysis_fps=0,
             read_failure_limit=2,
             stop_timeout_seconds=1,
         )
@@ -181,6 +199,34 @@ class LiveSurveillanceManagerTestCase(unittest.TestCase):
         self.assertEqual(log_count, 1)
         self.assertEqual(alert_count, 0)
 
+    def test_live_frames_are_sampled_for_qna_with_session_scope(self):
+        indexer = FakeFrameIndexer()
+        manager = LiveSurveillanceManager(
+            connection_factory=self.connection_factory,
+            capture_factory=lambda source: LoopingCapture(source),
+            runtime_factory=lambda connection: AnalysisRuntime(
+                engine=FakeAnalysisEngine(),
+                member_names={1: "Known Member"},
+            ),
+            frame_indexer_factory=lambda connection: indexer,
+            live_qa_analysis_fps=1000,
+            stop_timeout_seconds=1,
+        )
+        self.addCleanup(manager.shutdown)
+
+        started = manager.start(self.camera_id)
+        self.wait_for(lambda: manager.status().frames_processed >= 2)
+        manager.stop()
+
+        self.assertGreaterEqual(len(indexer.calls), 1)
+        self.assertEqual(indexer.calls[0]["camera_id"], self.camera_id)
+        self.assertEqual(
+            indexer.calls[0]["session_or_video_id"],
+            f"live_session_{started.session_id}",
+        )
+        self.assertIn(f"live_session_{started.session_id}", indexer.flushed)
+        self.assertTrue(indexer.reset_called)
+
     def test_start_rejects_missing_and_inactive_camera(self):
         with self.assertRaises(SurveillanceCameraNotFoundError):
             self.manager.start(999)
@@ -209,6 +255,7 @@ class LiveSurveillanceManagerTestCase(unittest.TestCase):
                 engine=FakeAnalysisEngine(),
                 member_names={},
             ),
+            live_qa_analysis_fps=0,
             stop_timeout_seconds=1,
         )
         self.addCleanup(manager.shutdown)

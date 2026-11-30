@@ -1,7 +1,8 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:flutter/material.dart' hide Text;
 
+import '../core/app_localization.dart';
 import '../core/timestamp_formatter.dart';
 import '../models/security_models.dart';
 import '../services/security_service.dart';
@@ -10,6 +11,8 @@ import '../widgets/app_message.dart';
 import '../widgets/app_page.dart';
 import '../widgets/empty_panel.dart';
 import '../widgets/header_block.dart';
+import '../widgets/localized_text.dart';
+import '../widgets/snapshot_evidence.dart';
 
 class LogsScreen extends StatefulWidget {
   const LogsScreen({super.key, this.service});
@@ -20,21 +23,208 @@ class LogsScreen extends StatefulWidget {
   State<LogsScreen> createState() => _LogsScreenState();
 }
 
+enum SecurityRecordFilter {
+  knownPerson,
+  unknownPerson,
+  fighting,
+  fireSmoke,
+  shooting,
+  robberyTheft,
+  restrictedArea,
+}
+
+extension SecurityRecordFilterDetails on SecurityRecordFilter {
+  String get label => switch (this) {
+    SecurityRecordFilter.knownPerson => 'Known person',
+    SecurityRecordFilter.unknownPerson => 'Unknown person',
+    SecurityRecordFilter.fighting => 'Fighting',
+    SecurityRecordFilter.fireSmoke => 'Fire / smoke',
+    SecurityRecordFilter.shooting => 'Weapon / shooting',
+    SecurityRecordFilter.robberyTheft => 'Robbery / theft',
+    SecurityRecordFilter.restrictedArea => 'Restricted area',
+  };
+
+  IconData get icon => switch (this) {
+    SecurityRecordFilter.knownPerson => Icons.verified_user_outlined,
+    SecurityRecordFilter.unknownPerson => Icons.person_search_outlined,
+    SecurityRecordFilter.fighting => Icons.sports_mma_outlined,
+    SecurityRecordFilter.fireSmoke => Icons.local_fire_department_outlined,
+    SecurityRecordFilter.shooting => Icons.gps_fixed,
+    SecurityRecordFilter.robberyTheft => Icons.front_hand_outlined,
+    SecurityRecordFilter.restrictedArea => Icons.fence_outlined,
+  };
+
+  Color get accentColor => switch (this) {
+    SecurityRecordFilter.knownPerson => AppColors.success,
+    SecurityRecordFilter.unknownPerson => AppColors.warning,
+    SecurityRecordFilter.fighting => AppColors.danger,
+    SecurityRecordFilter.fireSmoke => Colors.deepOrange,
+    SecurityRecordFilter.shooting => Colors.deepPurple,
+    SecurityRecordFilter.robberyTheft => Colors.brown,
+    SecurityRecordFilter.restrictedArea => AppColors.warning,
+  };
+
+  bool matchesLog(
+    DetectionLogModel log, {
+    Iterable<AlertModel> linkedAlerts = const [],
+  }) {
+    return switch (this) {
+      SecurityRecordFilter.knownPerson => log.status == 'known',
+      SecurityRecordFilter.unknownPerson => log.status != 'known',
+      _ => linkedAlerts.any(matchesAlert),
+    };
+  }
+
+  bool matchesAlert(AlertModel alert, {DetectionLogModel? linkedLog}) {
+    final type = alert.alertType.toLowerCase();
+    final message = alert.message.toLowerCase();
+    return switch (this) {
+      SecurityRecordFilter.knownPerson => linkedLog?.status == 'known',
+      SecurityRecordFilter.unknownPerson =>
+        (linkedLog != null && linkedLog.status != 'known') ||
+            type == 'unknown_person' ||
+            type == 'loitering' ||
+            message.contains('unknown person'),
+      SecurityRecordFilter.fighting =>
+        type == 'violence' ||
+            type == 'fighting' ||
+            message.contains('fight') ||
+            message.contains('violence') ||
+            message.contains('đánh nhau'),
+      SecurityRecordFilter.fireSmoke =>
+        type == 'fire_smoke' ||
+            message.contains('fire') ||
+            message.contains('smoke') ||
+            message.contains('explosion') ||
+            message.contains('cháy') ||
+            message.contains('nổ'),
+      SecurityRecordFilter.shooting =>
+        type == 'shooting' ||
+            type == 'weapon_drawn' ||
+            type == 'weapon_present' ||
+            type == 'knife_threat' ||
+            type == 'knife_present' ||
+            message.contains('shoot') ||
+            message.contains('gun') ||
+            message.contains('knife') ||
+            message.contains('firearm') ||
+            message.contains('bắn súng'),
+      SecurityRecordFilter.robberyTheft =>
+        type == 'theft' ||
+            type.startsWith('robbery') ||
+            message.contains('robbery') ||
+            message.contains('theft') ||
+            message.contains('stolen') ||
+            message.contains('cướp') ||
+            message.contains('trộm'),
+      SecurityRecordFilter.restrictedArea =>
+        type == 'restricted_area' ||
+            type == 'restricted_zone_entry' ||
+            type == 'zone_intrusion' ||
+            message.contains('restricted area') ||
+            message.contains('restricted zone') ||
+            message.contains('khu vực hạn chế') ||
+            message.contains('vùng cấm'),
+    };
+  }
+
+  bool matchesEvent(SecurityEventModel event) {
+    final type = event.eventType.toLowerCase();
+    final label = event.detectedLabel?.toLowerCase() ?? '';
+    return switch (this) {
+      SecurityRecordFilter.knownPerson ||
+      SecurityRecordFilter.unknownPerson => false,
+      SecurityRecordFilter.fighting => type == 'fighting' || type == 'violence',
+      SecurityRecordFilter.fireSmoke =>
+        type == 'fire_smoke' || label == 'fire' || label == 'smoke',
+      SecurityRecordFilter.shooting =>
+        type == 'shooting' ||
+            type == 'weapon_drawn' ||
+            type == 'weapon_present' ||
+            type == 'knife_threat' ||
+            type == 'knife_present' ||
+            const {
+              'gun',
+              'pistol',
+              'rifle',
+              'knife',
+              'scissors',
+            }.contains(label),
+      SecurityRecordFilter.robberyTheft =>
+        type == 'theft' ||
+            type == 'possible_theft' ||
+            type.startsWith('robbery'),
+      SecurityRecordFilter.restrictedArea =>
+        type == 'restricted_area' ||
+            type == 'restricted_zone_entry' ||
+            type == 'zone_intrusion',
+    };
+  }
+}
+
 class _LogsScreenState extends State<LogsScreen> {
   late final SecurityService _service = widget.service ?? SecurityService();
   Timer? _refreshTimer;
   List<DetectionLogModel> _logs = const [];
   List<AlertModel> _alerts = const [];
+  List<SecurityEventModel> _events = const [];
   Set<int> _selectedLogIds = const {};
   Set<int> _selectedAlertIds = const {};
+  Set<SecurityRecordFilter> _activeFilters = const {};
   bool _loading = true;
   bool _deletingLogs = false;
   bool _deletingAlerts = false;
   bool _refreshInFlight = false;
+  int _mutationRevision = 0;
   int _refreshFailures = 0;
   String? _error;
 
   bool get _busy => _loading || _deletingLogs || _deletingAlerts;
+
+  List<DetectionLogModel> get _visibleLogs {
+    if (_activeFilters.isEmpty) return _logs;
+    return _logs.where((log) {
+      final linkedAlerts = _alerts.where(
+        (alert) => alert.detectionLogId == log.id,
+      );
+      return _activeFilters.any(
+        (filter) => filter.matchesLog(log, linkedAlerts: linkedAlerts),
+      );
+    }).toList();
+  }
+
+  List<AlertModel> get _visibleAlerts {
+    if (_activeFilters.isEmpty) return _alerts;
+    return _alerts.where((alert) {
+      DetectionLogModel? linkedLog;
+      for (final log in _logs) {
+        if (log.id == alert.detectionLogId) {
+          linkedLog = log;
+          break;
+        }
+      }
+      return _activeFilters.any(
+        (filter) => filter.matchesAlert(alert, linkedLog: linkedLog),
+      );
+    }).toList();
+  }
+
+  List<SecurityEventModel> get _visibleEvents {
+    if (_activeFilters.isEmpty) return _events;
+    return _events
+        .where(
+          (event) => _activeFilters.any((filter) => filter.matchesEvent(event)),
+        )
+        .toList();
+  }
+
+  void _toggleFilter(SecurityRecordFilter filter) {
+    setState(() {
+      final next = {..._activeFilters};
+      if (!next.add(filter)) next.remove(filter);
+      _activeFilters = next;
+    });
+  }
 
   @override
   void initState() {
@@ -55,6 +245,7 @@ class _LogsScreenState extends State<LogsScreen> {
   Future<void> _refresh({bool background = false}) async {
     if (_refreshInFlight) return;
     _refreshInFlight = true;
+    final revision = _mutationRevision;
     if (!background) {
       setState(() {
         _loading = true;
@@ -65,11 +256,14 @@ class _LogsScreenState extends State<LogsScreen> {
       final values = await Future.wait([
         _service.listLogs(),
         _service.listAlerts(),
+        _service.listSecurityEvents(),
       ]);
       if (!mounted) return;
+      if (revision != _mutationRevision) return;
       setState(() {
         _logs = values[0] as List<DetectionLogModel>;
         _alerts = values[1] as List<AlertModel>;
+        _events = values[2] as List<SecurityEventModel>;
         _refreshFailures = 0;
         _error = null;
         _selectedLogIds = _selectedLogIds
@@ -150,13 +344,13 @@ class _LogsScreenState extends State<LogsScreen> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        icon: const Icon(Icons.delete_outline, color: AppColors.danger),
+        icon: Icon(Icons.delete_outline, color: AppColors.danger),
         title: Text(title),
         content: Text(message),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('Cancel'),
+            child: Text('Cancel'),
           ),
           FilledButton.icon(
             style: FilledButton.styleFrom(
@@ -164,8 +358,8 @@ class _LogsScreenState extends State<LogsScreen> {
               foregroundColor: Colors.white,
             ),
             onPressed: () => Navigator.of(context).pop(true),
-            icon: const Icon(Icons.delete_outline),
-            label: const Text('Delete'),
+            icon: Icon(Icons.delete_outline),
+            label: Text('Delete'),
           ),
         ],
       ),
@@ -260,7 +454,11 @@ class _LogsScreenState extends State<LogsScreen> {
     try {
       await _service.deleteAllLogs();
       if (!mounted) return;
-      setState(() => _selectedLogIds = const {});
+      setState(() {
+        _mutationRevision += 1;
+        _logs = const [];
+        _selectedLogIds = const {};
+      });
       await _refresh();
       if (!mounted) return;
       showAppSnackBar(
@@ -290,7 +488,11 @@ class _LogsScreenState extends State<LogsScreen> {
     try {
       await _service.deleteAllAlerts();
       if (!mounted) return;
-      setState(() => _selectedAlertIds = const {});
+      setState(() {
+        _mutationRevision += 1;
+        _alerts = const [];
+        _selectedAlertIds = const {};
+      });
       await _refresh();
       if (!mounted) return;
       showAppSnackBar(
@@ -307,96 +509,364 @@ class _LogsScreenState extends State<LogsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final listHeight = (MediaQuery.sizeOf(context).height - 330)
-        .clamp(420.0, 760.0)
+    final listHeight = (MediaQuery.sizeOf(context).height - 400)
+        .clamp(360.0, 700.0)
         .toDouble();
     final unknownLabels = _UnknownPersonLabels(logs: _logs, alerts: _alerts);
+    final visibleLogs = _visibleLogs;
+    final visibleAlerts = _visibleAlerts;
+    final visibleEvents = _visibleEvents;
+    final records = _UnifiedSecurityRecord.merge(
+      logs: visibleLogs,
+      alerts: visibleAlerts,
+      events: visibleEvents,
+    );
 
-    return DefaultTabController(
-      length: 2,
-      child: AppPage(
-        maxWidth: AppLayout.dataMaxWidth,
-        children: [
-          HeaderBlock(
-            title: 'Persistent Logs & Alerts',
-            subtitle:
-                'Only live-webcam events are saved. Uploaded-video events never appear here.',
-            icon: Icons.receipt_long,
-          ),
-          const SizedBox(height: AppSpacing.md),
-          if (_error != null)
-            _ErrorPanel(message: _error!, onRetry: _busy ? null : _refresh),
-          if (_error != null) const SizedBox(height: AppSpacing.md),
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(AppSpacing.md),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  const TabBar(
-                    tabs: [
-                      Tab(
-                        icon: Icon(Icons.fact_check_outlined),
-                        text: 'Detection logs',
-                      ),
-                      Tab(
-                        icon: Icon(Icons.notifications_outlined),
-                        text: 'Alerts',
-                      ),
-                    ],
-                  ),
-                  if (_loading) const LinearProgressIndicator(),
-                  if (_selectedLogIds.isNotEmpty) ...[
-                    const SizedBox(height: AppSpacing.md),
-                    _SelectionToolbar(
-                      label: '${_selectedLogIds.length} log selected',
-                      deleting: _deletingLogs,
-                      onClear: () => setState(() => _selectedLogIds = const {}),
-                      onDelete: _deleteSelectedLogs,
-                    ),
-                  ],
-                  if (_selectedAlertIds.isNotEmpty) ...[
-                    const SizedBox(height: AppSpacing.md),
-                    _SelectionToolbar(
-                      label: '${_selectedAlertIds.length} alert selected',
-                      deleting: _deletingAlerts,
-                      onClear: () =>
-                          setState(() => _selectedAlertIds = const {}),
-                      onDelete: _deleteSelectedAlerts,
-                    ),
-                  ],
+    return AppPage(
+      maxWidth: AppLayout.dataMaxWidth,
+      children: [
+        HeaderBlock(
+          title: 'Persistent Logs & Alerts',
+          subtitle:
+              'Review live detections, alerts, and indexed security events in one place.',
+          icon: Icons.receipt_long,
+        ),
+        const SizedBox(height: AppSpacing.md),
+        if (_error != null)
+          _ErrorPanel(message: _error!, onRetry: _busy ? null : _refresh),
+        if (_error != null) const SizedBox(height: AppSpacing.md),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(AppSpacing.md),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _RecordSummary(
+                  logCount: visibleLogs.length,
+                  alertCount: visibleAlerts.length,
+                  eventCount: visibleEvents.length,
+                ),
+                if (_loading) const LinearProgressIndicator(),
+                const SizedBox(height: AppSpacing.sm),
+                _SecurityFilterBar(
+                  selected: _activeFilters,
+                  visibleLogCount: visibleLogs.length,
+                  totalLogCount: _logs.length,
+                  visibleAlertCount: visibleAlerts.length,
+                  totalAlertCount: _alerts.length,
+                  visibleEventCount: visibleEvents.length,
+                  totalEventCount: _events.length,
+                  onToggle: _toggleFilter,
+                  onClear: () => setState(() => _activeFilters = const {}),
+                ),
+                if (_selectedLogIds.isNotEmpty) ...[
                   const SizedBox(height: AppSpacing.md),
-                  SizedBox(
-                    height: listHeight,
-                    child: TabBarView(
-                      children: [
-                        _DetectionLogsTab(
-                          logs: _logs,
-                          unknownLabels: unknownLabels,
-                          loading: _loading,
-                          deleting: _deletingLogs,
-                          selectedIds: _selectedLogIds,
-                          onToggleSelection: _toggleLogSelection,
-                          onDeleteAll: _deleteAllLogs,
+                  _SelectionToolbar(
+                    label: '${_selectedLogIds.length} log selected',
+                    deleting: _deletingLogs,
+                    onClear: () => setState(() => _selectedLogIds = const {}),
+                    onDelete: _deleteSelectedLogs,
+                  ),
+                ],
+                if (_selectedAlertIds.isNotEmpty) ...[
+                  const SizedBox(height: AppSpacing.md),
+                  _SelectionToolbar(
+                    label: '${_selectedAlertIds.length} alert selected',
+                    deleting: _deletingAlerts,
+                    onClear: () => setState(() => _selectedAlertIds = const {}),
+                    onDelete: _deleteSelectedAlerts,
+                  ),
+                ],
+                const SizedBox(height: AppSpacing.md),
+                SizedBox(
+                  height: listHeight,
+                  child: _UnifiedRecordsFeed(
+                    records: records,
+                    filtered: _activeFilters.isNotEmpty,
+                    unknownLabels: unknownLabels,
+                    loading: _loading,
+                    deletingLogs: _deletingLogs,
+                    deletingAlerts: _deletingAlerts,
+                    selectedLogIds: _selectedLogIds,
+                    selectedAlertIds: _selectedAlertIds,
+                    onToggleLogSelection: _toggleLogSelection,
+                    onToggleAlertSelection: _toggleAlertSelection,
+                    onToggleAlertRead: _toggleRead,
+                    onDeleteAllLogs: _deleteAllLogs,
+                    onDeleteAllAlerts: _deleteAllAlerts,
+                    totalLogCount: _logs.length,
+                    totalAlertCount: _alerts.length,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _RecordSummary extends StatelessWidget {
+  const _RecordSummary({
+    required this.logCount,
+    required this.alertCount,
+    required this.eventCount,
+  });
+
+  final int logCount;
+  final int alertCount;
+  final int eventCount;
+
+  @override
+  Widget build(BuildContext context) {
+    final chips = [
+      _RecordCountChip(
+        icon: Icons.fact_check_outlined,
+        label: 'Detection logs',
+        count: logCount,
+        color: AppColors.teal,
+      ),
+      _RecordCountChip(
+        icon: Icons.notifications_outlined,
+        label: 'Alerts',
+        count: alertCount,
+        color: AppColors.danger,
+      ),
+      _RecordCountChip(
+        icon: Icons.video_library_outlined,
+        label: 'Security & video events',
+        count: eventCount,
+        color: AppColors.warning,
+      ),
+    ];
+    return Padding(
+      padding: const EdgeInsets.only(bottom: AppSpacing.sm),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          if (constraints.maxWidth < AppBreakpoints.compact) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (final chip in chips) ...[
+                  chip,
+                  if (chip != chips.last) const SizedBox(height: AppSpacing.sm),
+                ],
+              ],
+            );
+          }
+          return Wrap(
+            spacing: AppSpacing.sm,
+            runSpacing: AppSpacing.sm,
+            children: chips,
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _RecordCountChip extends StatelessWidget {
+  const _RecordCountChip({
+    required this.icon,
+    required this.label,
+    required this.count,
+    required this.color,
+  });
+
+  final IconData icon;
+  final String label;
+  final int count;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      constraints: const BoxConstraints(maxWidth: 300),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: color.withAlpha(18),
+        borderRadius: BorderRadius.circular(AppRadii.sm),
+        border: Border.all(color: color.withAlpha(90)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 18, color: color),
+          const SizedBox(width: AppSpacing.sm),
+          Flexible(
+            child: Text(
+              '$label ($count)',
+              overflow: TextOverflow.ellipsis,
+              style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                color: AppColors.text,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SecurityFilterBar extends StatelessWidget {
+  const _SecurityFilterBar({
+    required this.selected,
+    required this.visibleLogCount,
+    required this.totalLogCount,
+    required this.visibleAlertCount,
+    required this.totalAlertCount,
+    required this.visibleEventCount,
+    required this.totalEventCount,
+    required this.onToggle,
+    required this.onClear,
+  });
+
+  final Set<SecurityRecordFilter> selected;
+  final int visibleLogCount;
+  final int totalLogCount;
+  final int visibleAlertCount;
+  final int totalAlertCount;
+  final int visibleEventCount;
+  final int totalEventCount;
+  final ValueChanged<SecurityRecordFilter> onToggle;
+  final VoidCallback onClear;
+
+  @override
+  Widget build(BuildContext context) {
+    final unselectedForeground = Theme.of(context).colorScheme.onSurface;
+
+    Widget buildFilterChip({
+      required String label,
+      required IconData icon,
+      required Color accentColor,
+      required bool selected,
+      required ValueChanged<bool> onSelected,
+      Key? key,
+    }) {
+      final foreground = selected ? Colors.white : unselectedForeground;
+      return FilterChip(
+        key: key,
+        label: Text(
+          label,
+          style: TextStyle(color: foreground, fontWeight: FontWeight.w800),
+        ),
+        avatar: Icon(icon, size: 17, color: foreground),
+        selected: selected,
+        selectedColor: accentColor,
+        checkmarkColor: Colors.white,
+        showCheckmark: false,
+        side: BorderSide(
+          color: selected ? accentColor : AppColors.borderStrong,
+          width: selected ? 2 : 1,
+        ),
+        onSelected: onSelected,
+      );
+    }
+
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: AppColors.surfaceSubtle,
+        borderRadius: BorderRadius.circular(AppRadii.sm),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final title = Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.filter_alt_outlined,
+                      size: 18,
+                      color: AppColors.teal,
+                    ),
+                    const SizedBox(width: AppSpacing.sm),
+                    Text(
+                      'Security filters',
+                      style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                        color: AppColors.text,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ],
+                );
+                final summary = Text(
+                  '$visibleLogCount/$totalLogCount logs • '
+                  '$visibleAlertCount/$totalAlertCount alerts • '
+                  '$visibleEventCount/$totalEventCount events',
+                  style: TextStyle(
+                    color: AppColors.textMuted,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                  ),
+                );
+                final clearButton = selected.isEmpty
+                    ? null
+                    : IconButton(
+                        onPressed: onClear,
+                        visualDensity: VisualDensity.compact,
+                        tooltip: context.tr('Clear filters'),
+                        icon: const Icon(
+                          Icons.filter_alt_off_outlined,
+                          size: 19,
                         ),
-                        _AlertsTab(
-                          alerts: _alerts,
-                          unknownLabels: unknownLabels,
-                          loading: _loading,
-                          deleting: _deletingAlerts,
-                          selectedIds: _selectedAlertIds,
-                          onToggleSelection: _toggleAlertSelection,
-                          onToggleRead: _toggleRead,
-                          onDeleteAll: _deleteAllAlerts,
-                        ),
-                      ],
+                      );
+
+                if (constraints.maxWidth < AppBreakpoints.compact) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(children: [title, const Spacer(), ?clearButton]),
+                      const SizedBox(height: AppSpacing.xs),
+                      summary,
+                    ],
+                  );
+                }
+
+                return Row(
+                  children: [title, const Spacer(), summary, ?clearButton],
+                );
+              },
+            ),
+            const SizedBox(height: AppSpacing.xs),
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(right: AppSpacing.sm),
+                    child: buildFilterChip(
+                      label: 'All events',
+                      icon: Icons.select_all,
+                      accentColor: AppColors.teal,
+                      selected: selected.isEmpty,
+                      onSelected: (_) => onClear(),
+                    ),
+                  ),
+                  ...SecurityRecordFilter.values.map(
+                    (filter) => Padding(
+                      padding: const EdgeInsets.only(right: AppSpacing.sm),
+                      child: buildFilterChip(
+                        key: ValueKey('security-filter-${filter.name}'),
+                        label: filter.label,
+                        icon: filter.icon,
+                        accentColor: filter.accentColor,
+                        selected: selected.contains(filter),
+                        onSelected: (_) => onToggle(filter),
+                      ),
                     ),
                   ),
                 ],
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -530,61 +1000,171 @@ class _UnknownPersonLabels {
   }
 }
 
-class _DetectionLogsTab extends StatelessWidget {
-  const _DetectionLogsTab({
-    required this.logs,
-    required this.unknownLabels,
-    required this.loading,
-    required this.deleting,
-    required this.selectedIds,
-    required this.onToggleSelection,
-    required this.onDeleteAll,
+enum _UnifiedRecordKind { detection, alert, securityEvent }
+
+class _UnifiedSecurityRecord {
+  const _UnifiedSecurityRecord._({
+    required this.kind,
+    required this.id,
+    required this.occurredAt,
+    this.log,
+    this.alert,
+    this.event,
   });
 
-  final List<DetectionLogModel> logs;
+  factory _UnifiedSecurityRecord.fromLog(DetectionLogModel log) =>
+      _UnifiedSecurityRecord._(
+        kind: _UnifiedRecordKind.detection,
+        id: log.id,
+        occurredAt: _parseTimestamp(log.detectedAt),
+        log: log,
+      );
+
+  factory _UnifiedSecurityRecord.fromAlert(AlertModel alert) =>
+      _UnifiedSecurityRecord._(
+        kind: _UnifiedRecordKind.alert,
+        id: alert.id,
+        occurredAt: _parseTimestamp(alert.createdAt),
+        alert: alert,
+      );
+
+  factory _UnifiedSecurityRecord.fromEvent(SecurityEventModel event) =>
+      _UnifiedSecurityRecord._(
+        kind: _UnifiedRecordKind.securityEvent,
+        id: event.id,
+        occurredAt: _parseTimestamp(event.createdAt),
+        event: event,
+      );
+
+  final _UnifiedRecordKind kind;
+  final int id;
+  final DateTime occurredAt;
+  final DetectionLogModel? log;
+  final AlertModel? alert;
+  final SecurityEventModel? event;
+
+  static DateTime _parseTimestamp(String value) =>
+      DateTime.tryParse(value)?.toUtc() ??
+      DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+
+  static List<_UnifiedSecurityRecord> merge({
+    required List<DetectionLogModel> logs,
+    required List<AlertModel> alerts,
+    required List<SecurityEventModel> events,
+  }) {
+    final records = <_UnifiedSecurityRecord>[
+      ...logs.map(_UnifiedSecurityRecord.fromLog),
+      ...alerts.map(_UnifiedSecurityRecord.fromAlert),
+      ...events.map(_UnifiedSecurityRecord.fromEvent),
+    ];
+    records.sort((a, b) {
+      final byTime = b.occurredAt.compareTo(a.occurredAt);
+      if (byTime != 0) return byTime;
+      final byKind = a.kind.index.compareTo(b.kind.index);
+      if (byKind != 0) return byKind;
+      return b.id.compareTo(a.id);
+    });
+    return records;
+  }
+}
+
+class _UnifiedRecordsFeed extends StatelessWidget {
+  const _UnifiedRecordsFeed({
+    required this.records,
+    required this.filtered,
+    required this.unknownLabels,
+    required this.loading,
+    required this.deletingLogs,
+    required this.deletingAlerts,
+    required this.selectedLogIds,
+    required this.selectedAlertIds,
+    required this.onToggleLogSelection,
+    required this.onToggleAlertSelection,
+    required this.onToggleAlertRead,
+    required this.onDeleteAllLogs,
+    required this.onDeleteAllAlerts,
+    required this.totalLogCount,
+    required this.totalAlertCount,
+  });
+
+  final List<_UnifiedSecurityRecord> records;
+  final bool filtered;
   final _UnknownPersonLabels unknownLabels;
   final bool loading;
-  final bool deleting;
-  final Set<int> selectedIds;
-  final void Function(DetectionLogModel log, bool selected) onToggleSelection;
-  final VoidCallback onDeleteAll;
+  final bool deletingLogs;
+  final bool deletingAlerts;
+  final Set<int> selectedLogIds;
+  final Set<int> selectedAlertIds;
+  final void Function(DetectionLogModel log, bool selected)
+  onToggleLogSelection;
+  final void Function(AlertModel alert, bool selected) onToggleAlertSelection;
+  final ValueChanged<AlertModel> onToggleAlertRead;
+  final VoidCallback onDeleteAllLogs;
+  final VoidCallback onDeleteAllAlerts;
+  final int totalLogCount;
+  final int totalAlertCount;
 
   @override
   Widget build(BuildContext context) {
-    if (loading && logs.isEmpty) {
-      return const _LoadingRows(label: 'Loading detection logs');
+    if (loading && records.isEmpty) {
+      return const _LoadingRows(label: 'Loading security activity');
     }
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _TabActionRow(
-          title: 'Live detection history',
-          action: OutlinedButton.icon(
-            onPressed: logs.isEmpty || deleting ? null : onDeleteAll,
-            icon: const Icon(Icons.delete_sweep_outlined),
-            label: const Text('Delete all logs'),
+          title: 'All security activity (${records.length})',
+          action: Wrap(
+            spacing: AppSpacing.sm,
+            runSpacing: AppSpacing.sm,
+            children: [
+              _DestructiveActionButton(
+                onPressed: totalLogCount == 0 || deletingLogs
+                    ? null
+                    : onDeleteAllLogs,
+                icon: Icons.delete_sweep_outlined,
+                label: 'Delete all logs',
+                deleting: deletingLogs,
+              ),
+              _DestructiveActionButton(
+                onPressed: totalAlertCount == 0 || deletingAlerts
+                    ? null
+                    : onDeleteAllAlerts,
+                icon: Icons.notifications_off_outlined,
+                label: 'Delete all alerts',
+                deleting: deletingAlerts,
+              ),
+            ],
           ),
         ),
         const SizedBox(height: AppSpacing.sm),
         Expanded(
-          child: logs.isEmpty
-              ? const EmptyPanel(
+          child: records.isEmpty
+              ? EmptyPanel(
                   icon: Icons.inbox_outlined,
-                  title: 'No live detection logs',
-                  message: 'Start live surveillance to create history.',
+                  title: filtered
+                      ? 'No matching security activity'
+                      : 'No security activity yet',
+                  message: filtered
+                      ? 'Try selecting a different security filter.'
+                      : 'Live detections, alerts, and uploaded-video events will appear here.',
                 )
               : ListView.builder(
-                  itemCount: logs.length,
+                  itemCount: records.length,
                   itemBuilder: (context, index) {
-                    final log = logs[index];
-                    return _DetectionLogRow(
-                      log: log,
-                      title: unknownLabels.labelForLog(log),
-                      selected: selectedIds.contains(log.id),
-                      deleting: deleting,
-                      onSelected: (selected) =>
-                          onToggleSelection(log, selected),
+                    final record = records[index];
+                    return KeyedSubtree(
+                      key: ValueKey('unified-${record.kind.name}-${record.id}'),
+                      child: switch (record.kind) {
+                        _UnifiedRecordKind.detection => _buildDetection(
+                          record.log!,
+                        ),
+                        _UnifiedRecordKind.alert => _buildAlert(record.alert!),
+                        _UnifiedRecordKind.securityEvent => _SecurityEventRow(
+                          event: record.event!,
+                        ),
+                      },
                     );
                   },
                 ),
@@ -592,72 +1172,132 @@ class _DetectionLogsTab extends StatelessWidget {
       ],
     );
   }
+
+  Widget _buildDetection(DetectionLogModel log) => _DetectionLogRow(
+    log: log,
+    title: unknownLabels.labelForLog(log),
+    selected: selectedLogIds.contains(log.id),
+    deleting: deletingLogs,
+    onSelected: (selected) => onToggleLogSelection(log, selected),
+  );
+
+  Widget _buildAlert(AlertModel alert) => _AlertRow(
+    alert: alert,
+    title: unknownLabels.labelForAlert(alert),
+    selected: selectedAlertIds.contains(alert.id),
+    deleting: deletingAlerts,
+    onSelected: (selected) => onToggleAlertSelection(alert, selected),
+    onToggleRead: () => onToggleAlertRead(alert),
+  );
 }
 
-class _AlertsTab extends StatelessWidget {
-  const _AlertsTab({
-    required this.alerts,
-    required this.unknownLabels,
-    required this.loading,
+class _DestructiveActionButton extends StatelessWidget {
+  const _DestructiveActionButton({
+    required this.onPressed,
+    required this.icon,
+    required this.label,
     required this.deleting,
-    required this.selectedIds,
-    required this.onToggleSelection,
-    required this.onToggleRead,
-    required this.onDeleteAll,
   });
 
-  final List<AlertModel> alerts;
-  final _UnknownPersonLabels unknownLabels;
-  final bool loading;
+  final VoidCallback? onPressed;
+  final IconData icon;
+  final String label;
   final bool deleting;
-  final Set<int> selectedIds;
-  final void Function(AlertModel alert, bool selected) onToggleSelection;
-  final ValueChanged<AlertModel> onToggleRead;
-  final VoidCallback onDeleteAll;
 
   @override
   Widget build(BuildContext context) {
-    if (loading && alerts.isEmpty) {
-      return const _LoadingRows(label: 'Loading alerts');
-    }
+    return OutlinedButton.icon(
+      style: OutlinedButton.styleFrom(
+        foregroundColor: AppColors.danger,
+        side: BorderSide(
+          color: onPressed == null
+              ? AppColors.borderStrong
+              : AppColors.danger.withAlpha(150),
+        ),
+      ),
+      onPressed: onPressed,
+      icon: deleting
+          ? const SizedBox.square(
+              dimension: 16,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            )
+          : Icon(icon),
+      label: Text(label),
+    );
+  }
+}
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        _TabActionRow(
-          title: 'Alert inbox',
-          action: OutlinedButton.icon(
-            onPressed: alerts.isEmpty || deleting ? null : onDeleteAll,
-            icon: const Icon(Icons.delete_sweep_outlined),
-            label: const Text('Delete all alerts'),
-          ),
-        ),
-        const SizedBox(height: AppSpacing.sm),
-        Expanded(
-          child: alerts.isEmpty
-              ? const EmptyPanel(
-                  icon: Icons.notifications_none,
-                  title: 'No persistent alerts',
-                  message:
-                      'Confirmed unknown people from live mode appear here.',
-                )
-              : ListView.builder(
-                  itemCount: alerts.length,
-                  itemBuilder: (context, index) {
-                    final alert = alerts[index];
-                    return _AlertRow(
-                      alert: alert,
-                      title: unknownLabels.labelForAlert(alert),
-                      selected: selectedIds.contains(alert.id),
-                      deleting: deleting,
-                      onSelected: (selected) =>
-                          onToggleSelection(alert, selected),
-                      onToggleRead: () => onToggleRead(alert),
-                    );
-                  },
-                ),
-        ),
-      ],
+class _SecurityEventRow extends StatelessWidget {
+  const _SecurityEventRow({required this.event});
+
+  final SecurityEventModel event;
+
+  bool get _danger => const {
+    'fighting',
+    'violence',
+    'fire_smoke',
+    'shooting',
+    'weapon_drawn',
+    'weapon_present',
+    'knife_threat',
+    'knife_present',
+  }.contains(event.eventType);
+
+  IconData get _icon => switch (event.eventType) {
+    'fire_smoke' => Icons.local_fire_department,
+    'fighting' || 'violence' => Icons.sports_mma,
+    'shooting' || 'weapon_drawn' || 'weapon_present' => Icons.gps_fixed,
+    'knife_threat' || 'knife_present' => Icons.warning_amber_rounded,
+    'robbery_motorbike' => Icons.two_wheeler,
+    'robbery_backpack' ||
+    'robbery_phone' ||
+    'theft' ||
+    'possible_theft' => Icons.front_hand_outlined,
+    _ => Icons.shield_outlined,
+  };
+
+  String get _title => event.eventType
+      .split('_')
+      .map(
+        (word) => word.isEmpty
+            ? word
+            : '${word[0].toUpperCase()}${word.substring(1)}',
+      )
+      .join(' ');
+
+  String _formatPosition(double seconds) {
+    final minutes = seconds ~/ 60;
+    final remainder = (seconds % 60).floor();
+    return '${minutes.toString().padLeft(2, '0')}:${remainder.toString().padLeft(2, '0')}';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final confidence = '${(event.confidence * 100).toStringAsFixed(1)}%';
+    final range = event.startTimestamp == event.endTimestamp
+        ? _formatPosition(event.startTimestamp)
+        : '${_formatPosition(event.startTimestamp)}–${_formatPosition(event.endTimestamp)}';
+    final object = event.detectedLabel == null
+        ? ''
+        : ' • ${event.detectedLabel}';
+    return _SelectableRecordCard(
+      selected: false,
+      severe: _danger,
+      recordType: event.sourceType == 'qa_video'
+          ? 'UPLOADED VIDEO EVENT'
+          : 'SECURITY EVENT',
+      recordTypeColor: AppColors.warning,
+      icon: Icon(_icon, color: _danger ? AppColors.danger : AppColors.warning),
+      title: '$_title • Confidence $confidence',
+      subtitle: '${event.sourceName}$object • $range',
+      timestamp: formatBackendTimestamp(event.createdAt),
+      evidence: event.snapshotUrl == null
+          ? null
+          : SnapshotEvidenceThumbnail(
+              key: ValueKey('security-event-snapshot-${event.id}'),
+              snapshotUrl: event.snapshotUrl,
+            ),
+      onTap: null,
     );
   }
 }
@@ -730,6 +1370,8 @@ class _DetectionLogRow extends StatelessWidget {
     return _SelectableRecordCard(
       selected: selected,
       severe: !isKnown,
+      recordType: 'DETECTION LOG',
+      recordTypeColor: AppColors.teal,
       icon: Icon(
         isKnown ? Icons.verified_user : Icons.person_search,
         color: isKnown ? AppColors.success : AppColors.warning,
@@ -759,20 +1401,56 @@ class _AlertRow extends StatelessWidget {
   final ValueChanged<bool> onSelected;
   final VoidCallback onToggleRead;
 
+  IconData get _categoryIcon {
+    switch (alert.category) {
+      case AlertCategory.knifeThreat:
+      case AlertCategory.weaponDrawn:
+        return Icons.warning_amber_rounded;
+      case AlertCategory.fireSmoke:
+        return Icons.local_fire_department;
+      case AlertCategory.theft:
+        return Icons.front_hand_outlined;
+      case AlertCategory.loitering:
+        return Icons.timelapse;
+      case AlertCategory.restrictedArea:
+        return Icons.fence;
+      case AlertCategory.unknownPerson:
+        return Icons.person_off_outlined;
+      default:
+        return alert.isRead
+            ? Icons.notifications_none
+            : Icons.notification_important;
+    }
+  }
+
+  Color get _categoryColor {
+    switch (alert.category) {
+      case AlertCategory.knifeThreat:
+      case AlertCategory.weaponDrawn:
+      case AlertCategory.fireSmoke:
+      case AlertCategory.violence:
+        return AppColors.danger;
+      case AlertCategory.theft:
+      case AlertCategory.restrictedArea:
+        return AppColors.warning;
+      case AlertCategory.loitering:
+        return Colors.deepPurple;
+      default:
+        return alert.isRead ? AppColors.textMuted : AppColors.danger;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return _SelectableRecordCard(
       selected: selected,
       severe: !alert.isRead,
+      recordType: 'ALERT',
+      recordTypeColor: AppColors.danger,
       icon: Stack(
         clipBehavior: Clip.none,
         children: [
-          Icon(
-            alert.isRead
-                ? Icons.notifications_none
-                : Icons.notification_important,
-            color: alert.isRead ? AppColors.textMuted : AppColors.danger,
-          ),
+          Icon(_categoryIcon, color: _categoryColor),
           if (!alert.isRead)
             Positioned(
               right: -1,
@@ -780,17 +1458,23 @@ class _AlertRow extends StatelessWidget {
               child: Container(
                 width: 8,
                 height: 8,
-                decoration: const BoxDecoration(
-                  color: AppColors.danger,
+                decoration: BoxDecoration(
+                  color: _categoryColor,
                   shape: BoxShape.circle,
                 ),
               ),
             ),
         ],
       ),
-      title: title,
-      subtitle: alert.cameraName,
+      title: '${alert.categoryTitle}: $title',
+      subtitle: '${alert.cameraName} • ${alert.message}',
       timestamp: formatBackendTimestamp(alert.createdAt),
+      evidence: alert.snapshotUrl == null
+          ? null
+          : SnapshotEvidenceThumbnail(
+              key: ValueKey('alert-snapshot-${alert.id}'),
+              snapshotUrl: alert.snapshotUrl,
+            ),
       trailing: TextButton(
         onPressed: onToggleRead,
         child: Text(alert.isRead ? 'Mark unread' : 'Mark read'),
@@ -809,6 +1493,9 @@ class _SelectableRecordCard extends StatelessWidget {
     required this.subtitle,
     required this.timestamp,
     required this.onTap,
+    required this.recordType,
+    required this.recordTypeColor,
+    this.evidence,
     this.trailing,
   });
 
@@ -819,6 +1506,9 @@ class _SelectableRecordCard extends StatelessWidget {
   final String subtitle;
   final String timestamp;
   final VoidCallback? onTap;
+  final String recordType;
+  final Color recordTypeColor;
+  final Widget? evidence;
   final Widget? trailing;
 
   @override
@@ -851,17 +1541,43 @@ class _SelectableRecordCard extends StatelessWidget {
                       height: 48,
                       child: Center(
                         child: selected
-                            ? const Icon(Icons.check_box, color: AppColors.teal)
+                            ? Icon(Icons.check_box, color: AppColors.teal)
                             : null,
                       ),
                     ),
                     const SizedBox(width: AppSpacing.sm),
                     SizedBox(width: 32, child: Center(child: icon)),
                     const SizedBox(width: AppSpacing.md),
+                    if (evidence != null) ...[
+                      evidence!,
+                      const SizedBox(width: AppSpacing.md),
+                    ],
                     Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 3,
+                            ),
+                            decoration: BoxDecoration(
+                              color: recordTypeColor.withAlpha(20),
+                              borderRadius: BorderRadius.circular(999),
+                              border: Border.all(
+                                color: recordTypeColor.withAlpha(90),
+                              ),
+                            ),
+                            child: Text(
+                              recordType,
+                              style: Theme.of(context).textTheme.labelSmall
+                                  ?.copyWith(
+                                    color: recordTypeColor,
+                                    fontWeight: FontWeight.w900,
+                                  ),
+                            ),
+                          ),
+                          const SizedBox(height: AppSpacing.xs),
                           Text(
                             title,
                             maxLines: 2,
@@ -951,7 +1667,7 @@ class _SelectionToolbar extends StatelessWidget {
             ),
             TextButton(
               onPressed: deleting ? null : onClear,
-              child: const Text('Clear selection'),
+              child: Text('Clear selection'),
             ),
             const SizedBox(width: AppSpacing.sm),
             FilledButton.icon(
@@ -965,7 +1681,7 @@ class _SelectionToolbar extends StatelessWidget {
                       dimension: 16,
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
-                  : const Icon(Icons.delete_outline),
+                  : Icon(Icons.delete_outline),
               label: Text(deleting ? 'Deleting' : 'Delete selected'),
             ),
           ],
@@ -999,7 +1715,7 @@ class _LoadingRows extends StatelessWidget {
             const SizedBox(height: AppSpacing.lg),
             ...List.generate(
               4,
-              (_) => const Padding(
+              (_) => Padding(
                 padding: EdgeInsets.only(bottom: AppSpacing.md),
                 child: LinearProgressIndicator(),
               ),
@@ -1026,8 +1742,8 @@ class _ErrorPanel extends StatelessWidget {
       compact: true,
       action: OutlinedButton.icon(
         onPressed: onRetry,
-        icon: const Icon(Icons.refresh),
-        label: const Text('Retry'),
+        icon: Icon(Icons.refresh),
+        label: Text('Retry'),
       ),
     );
   }

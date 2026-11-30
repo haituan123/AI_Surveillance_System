@@ -3,8 +3,10 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/material.dart';
+import 'package:flutter/material.dart' hide Text;
 
+import '../core/app_localization.dart';
+import '../core/api_config.dart';
 import '../models/security_models.dart';
 import '../services/security_service.dart';
 import '../theme/app_tokens.dart';
@@ -12,6 +14,7 @@ import '../widgets/app_message.dart';
 import '../widgets/app_page.dart';
 import '../widgets/empty_panel.dart';
 import '../widgets/header_block.dart';
+import '../widgets/localized_text.dart';
 import '../widgets/status_badge.dart';
 
 enum _SurveillanceMode { live, uploadedVideo }
@@ -518,8 +521,8 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
                 if (_cameras.isNotEmpty)
                   DropdownButtonFormField<int>(
                     initialValue: _selectedCameraId,
-                    decoration: const InputDecoration(
-                      labelText: 'Camera',
+                    decoration: InputDecoration(
+                      labelText: context.tr('Camera'),
                       prefixIcon: Icon(Icons.videocam_outlined),
                     ),
                     items: _cameras
@@ -540,8 +543,8 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
                         'Add the laptop webcam before starting live surveillance.',
                     action: OutlinedButton.icon(
                       onPressed: _busy ? null : _addWebcam,
-                      icon: const Icon(Icons.add_a_photo_outlined),
-                      label: const Text('Add laptop webcam'),
+                      icon: Icon(Icons.add_a_photo_outlined),
+                      label: Text('Add laptop webcam'),
                     ),
                   ),
                 const SizedBox(height: AppSpacing.lg),
@@ -553,16 +556,16 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
                             !_busy && !running && _selectedCameraId != null
                             ? _startLive
                             : null,
-                        icon: const Icon(Icons.play_arrow),
-                        label: const Text('Start'),
+                        icon: Icon(Icons.play_arrow),
+                        label: Text('Start'),
                       ),
                     ),
                     const SizedBox(width: AppSpacing.md),
                     Expanded(
                       child: OutlinedButton.icon(
                         onPressed: !_busy && running ? _stopLive : null,
-                        icon: const Icon(Icons.stop),
-                        label: const Text('Stop'),
+                        icon: Icon(Icons.stop),
+                        label: Text('Stop'),
                       ),
                     ),
                   ],
@@ -579,8 +582,8 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
             message: liveError,
             action: OutlinedButton.icon(
               onPressed: _busy ? null : _loadLive,
-              icon: const Icon(Icons.refresh),
-              label: const Text('Retry camera'),
+              icon: Icon(Icons.refresh),
+              label: Text('Retry camera'),
             ),
           ),
         ],
@@ -632,8 +635,8 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
                 const SizedBox(height: AppSpacing.lg),
                 FilledButton.icon(
                   onPressed: !_busy && status == null ? _pickAndAnalyze : null,
-                  icon: const Icon(Icons.upload_file),
-                  label: const Text('Choose video'),
+                  icon: Icon(Icons.upload_file),
+                  label: Text('Choose video'),
                 ),
                 const SizedBox(height: AppSpacing.sm),
                 OutlinedButton.icon(
@@ -1099,9 +1102,9 @@ class _RestrictedZonePanel extends StatelessWidget {
             TextField(
               controller: nameController,
               enabled: running,
-              decoration: const InputDecoration(
-                labelText: 'Zone name',
-                hintText: 'Server door',
+              decoration: InputDecoration(
+                labelText: context.tr('Zone name'),
+                hintText: context.tr('Server door'),
                 prefixIcon: Icon(Icons.edit_location_alt_outlined),
               ),
               textInputAction: TextInputAction.done,
@@ -1113,18 +1116,18 @@ class _RestrictedZonePanel extends StatelessWidget {
               children: [
                 FilledButton.icon(
                   onPressed: onSave,
-                  icon: const Icon(Icons.save_outlined),
+                  icon: Icon(Icons.save_outlined),
                   label: Text('Save ${draftPoints.length}/4 points'),
                 ),
                 OutlinedButton.icon(
                   onPressed: onUndo,
-                  icon: const Icon(Icons.undo),
-                  label: const Text('Undo'),
+                  icon: Icon(Icons.undo),
+                  label: Text('Undo'),
                 ),
                 OutlinedButton.icon(
                   onPressed: onClear,
-                  icon: const Icon(Icons.clear),
-                  label: const Text('Clear'),
+                  icon: Icon(Icons.clear),
+                  label: Text('Clear'),
                 ),
               ],
             ),
@@ -1160,11 +1163,11 @@ class _RestrictedZonePanel extends StatelessWidget {
                         : '${zone.points.length} points · inactive',
                   ),
                   trailing: IconButton(
-                    tooltip: 'Delete zone',
+                    tooltip: context.tr('Delete zone'),
                     onPressed: onDelete == null
                         ? null
                         : () => onDelete!(zone.id),
-                    icon: const Icon(Icons.delete_outline),
+                    icon: Icon(Icons.delete_outline),
                   ),
                 ),
               ),
@@ -1296,7 +1299,7 @@ class _ZoneDraftPainter extends CustomPainter {
     final painter = TextPainter(
       text: TextSpan(
         text: '$index',
-        style: const TextStyle(
+        style: TextStyle(
           color: Colors.black,
           fontSize: 11,
           fontWeight: FontWeight.w800,
@@ -1354,6 +1357,12 @@ class _VideoDetectionSummary extends StatelessWidget {
                     label: '${results!.unknownEvents} unknown',
                     tone: StatusBadgeTone.warning,
                   ),
+                  if (results!.threatEvents > 0)
+                    StatusBadge(
+                      icon: Icons.gpp_maybe,
+                      label: '${results!.threatEvents} threats',
+                      tone: StatusBadgeTone.danger,
+                    ),
                 ],
               ),
             ],
@@ -1369,7 +1378,9 @@ class _VideoDetectionSummary extends StatelessWidget {
               ...events.reversed.map(
                 (event) => _VideoEventTile(
                   event,
-                  title: unknownLabels.labelForEvent(event),
+                  title: event.isThreat
+                      ? event.eventType.replaceAll('_', ' ')
+                      : unknownLabels.labelForEvent(event),
                 ),
               ),
           ],
@@ -1403,13 +1414,16 @@ class _LiveUnknownPersonLabels {
 class _VideoUnknownPersonLabels {
   _VideoUnknownPersonLabels(List<TemporaryVideoEventModel> events) {
     final unknownEvents =
-        events.where((event) => event.status != 'known').toList()..sort((a, b) {
-          final timeComparison = a.timestampSeconds.compareTo(
-            b.timestampSeconds,
-          );
-          if (timeComparison != 0) return timeComparison;
-          return a.frameIndex.compareTo(b.frameIndex);
-        });
+        events
+            .where((event) => !event.isThreat && event.status != 'known')
+            .toList()
+          ..sort((a, b) {
+            final timeComparison = a.timestampSeconds.compareTo(
+              b.timestampSeconds,
+            );
+            if (timeComparison != 0) return timeComparison;
+            return a.frameIndex.compareTo(b.frameIndex);
+          });
     for (final entry in unknownEvents.indexed) {
       _labelsByEvent[entry.$2] = _format(entry.$1 + 1);
     }
@@ -1418,6 +1432,7 @@ class _VideoUnknownPersonLabels {
   final Map<TemporaryVideoEventModel, String> _labelsByEvent = {};
 
   String labelForEvent(TemporaryVideoEventModel event) {
+    if (event.isThreat) return event.eventType.replaceAll('_', ' ');
     if (event.status == 'known') return event.memberName ?? 'Known person';
     return _labelsByEvent[event] ?? 'Unknown Person';
   }
@@ -1470,17 +1485,39 @@ class _VideoEventTile extends StatelessWidget {
       padding: const EdgeInsets.only(bottom: AppSpacing.sm),
       child: ListTile(
         contentPadding: EdgeInsets.zero,
-        leading: Icon(
-          event.status == 'known' ? Icons.verified_user : Icons.warning_amber,
-        ),
+        leading: event.snapshotUrl != null
+            ? ClipRRect(
+                borderRadius: BorderRadius.circular(AppRadii.sm),
+                child: Image.network(
+                  '${ApiConfig.baseUrl}${event.snapshotUrl}',
+                  width: 72,
+                  height: 52,
+                  fit: BoxFit.cover,
+                  errorBuilder: (context, error, stackTrace) => const SizedBox(
+                    width: 72,
+                    height: 52,
+                    child: Icon(Icons.broken_image_outlined),
+                  ),
+                ),
+              )
+            : Icon(
+                event.status == 'known'
+                    ? Icons.verified_user
+                    : event.isThreat
+                    ? Icons.gpp_maybe
+                    : Icons.warning_amber,
+              ),
         title: Text(title),
         subtitle: Text(
           '${event.timestampSeconds.toStringAsFixed(1)}s · '
-          '${event.eventType.replaceAll('_', ' ')}',
+          '${event.detectedLabel ?? event.eventType.replaceAll('_', ' ')}'
+          '${event.confidence == null ? '' : ' · ${(event.confidence! * 100).toStringAsFixed(1)}%'}',
         ),
         trailing: StatusBadge(
-          label: event.status,
-          tone: event.status == 'known'
+          label: event.isThreat ? 'threat' : (event.status ?? 'event'),
+          tone: event.isThreat
+              ? StatusBadgeTone.danger
+              : event.status == 'known'
               ? StatusBadgeTone.success
               : StatusBadgeTone.warning,
         ),
@@ -1542,10 +1579,10 @@ class _ErrorBanner extends StatelessWidget {
           if (onRetry != null)
             OutlinedButton.icon(
               onPressed: onRetry,
-              icon: const Icon(Icons.refresh),
-              label: const Text('Retry'),
+              icon: Icon(Icons.refresh),
+              label: Text('Retry'),
             ),
-          TextButton(onPressed: onDismiss, child: const Text('Dismiss')),
+          TextButton(onPressed: onDismiss, child: Text('Dismiss')),
         ],
       ),
     );
