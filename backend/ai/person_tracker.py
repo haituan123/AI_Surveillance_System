@@ -35,16 +35,8 @@ class YoloByteTracker:
             return self._model
 
     def _get_object_model(self):
-        with self._load_lock:
-            if self._object_model is None:
-                try:
-                    from ultralytics import YOLO
-                except ImportError as exc:
-                    raise RuntimeError(
-                        "Ultralytics is required for security-object analysis."
-                    ) from exc
-                self._object_model = YOLO(self.model_path)
-            return self._object_model
+        # Share the same YOLO model instance to avoid double RAM/VRAM usage.
+        return self._get_model()
 
     def track_frame(self, frame_bgr: np.ndarray) -> list[TrackedPerson]:
         if frame_bgr is None or frame_bgr.size == 0:

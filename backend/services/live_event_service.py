@@ -1,4 +1,5 @@
 import re
+import shutil
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -23,27 +24,79 @@ from backend.app.models import AlertType, DetectionStatus
 from backend.services.zone_service import RestrictedZone
 
 
-# Mapping AlertType → subfolder name inside each camera directory
+# Mapping AlertType / ThreatType → subfolder name inside each camera directory
 _ALERT_TYPE_FOLDER: dict[str, str] = {
     AlertType.UNKNOWN_PERSON.value: "known",
+    "known": "known",
     AlertType.RESTRICTED_AREA.value: "restricted_area",
     AlertType.LOITERING.value: "loitering",
     AlertType.KNIFE_THREAT.value: "knife_threat",
     AlertType.WEAPON_DRAWN.value: "weapon_drawn",
+    "shooting": "weapon_drawn",
     AlertType.FIRE_SMOKE.value: "fire_smoke",
-    AlertType.THEFT.value: "theft",
-    AlertType.VIOLENCE.value: "violence",
+    AlertType.THEFT.value: "robbery",
+    "robbery_motorbike": "robbery",
+    "robbery_backpack": "robbery",
+    "robbery_phone": "robbery",
+    AlertType.VIOLENCE.value: "fighting",
     "fighting": "fighting",
-    "robbery_motorbike": "motorcycle_robbery",
-    "robbery_backpack": "bag_robbery",
-    "robbery_phone": "phone_robbery",
 }
+
+CAMERA_ALERT_FOLDERS: tuple[str, ...] = (
+    "known",
+    "restricted_area",
+    "fighting",
+    "loitering",
+    "knife_threat",
+    "weapon_drawn",
+    "fire_smoke",
+    "robbery",
+)
 
 
 def _sanitize_camera_name(name: str) -> str:
     """Convert camera name to a safe filesystem directory name."""
     sanitized = re.sub(r"[^\w\-. ]", "_", name).strip()
     return sanitized or "unnamed_camera"
+
+
+def camera_snapshot_dir(
+    camera_id: int,
+    camera_name: str = "",
+    *,
+    live_snapshots_dir: Path = LIVE_SNAPSHOTS_DIR,
+) -> Path:
+    """Return the dedicated snapshot directory for a camera stream."""
+    folder = (
+        f"camera_{camera_id}_{_sanitize_camera_name(camera_name)}"
+        if camera_name
+        else f"camera_{camera_id}"
+    )
+    return live_snapshots_dir / folder
+
+
+def ensure_camera_alert_dirs(camera_dir: Path) -> None:
+    """Pre-create all standard alert subfolders inside a camera directory."""
+    for folder in CAMERA_ALERT_FOLDERS:
+        (camera_dir / folder).mkdir(parents=True, exist_ok=True)
+
+
+def delete_camera_snapshots(
+    camera_id: int,
+    camera_name: str = "",
+    *,
+    live_snapshots_dir: Path = LIVE_SNAPSHOTS_DIR,
+) -> bool:
+    """Delete the entire snapshot directory for a camera stream."""
+    target = camera_snapshot_dir(
+        camera_id,
+        camera_name,
+        live_snapshots_dir=live_snapshots_dir,
+    )
+    if target.exists() and target.is_dir():
+        shutil.rmtree(target)
+        return True
+    return False
 
 
 @dataclass
@@ -116,12 +169,13 @@ class LiveEventRecorder:
         self.track_state_ttl_seconds = max(alert_cooldown_seconds, 1.0)
         self._track_states: dict[int, _TrackEventState] = {}
 
-        # Pre-compute the camera-specific snapshot base directory
-        self._camera_snapshot_base = (
-            self.live_snapshots_dir / _sanitize_camera_name(self.camera_name)
-            if self.camera_name
-            else self.snapshots_dir
+        # Pre-compute and initialize the camera-specific snapshot base directory
+        self._camera_snapshot_base = camera_snapshot_dir(
+            self.camera_id,
+            self.camera_name,
+            live_snapshots_dir=self.live_snapshots_dir,
         )
+        ensure_camera_alert_dirs(self._camera_snapshot_base)
 
     def process(
         self,
@@ -437,19 +491,18 @@ class LiveEventRecorder:
         content: bytes,
         analysis: FrameAnalysis,
         *,
-        alert_type: AlertType | None = None,
+        alert_type: AlertType | str | None = None,
     ) -> str:
         if not content:
             raise ValueError("Annotated snapshot cannot be empty")
 
-        # Determine target directory based on camera name and alert type
-        if self.camera_name and alert_type is not None:
-            folder_name = _ALERT_TYPE_FOLDER.get(
-                alert_type.value, alert_type.value,
-            )
+        # Determine target directory based on camera directory and alert type
+        if alert_type is not None:
+            raw_type = alert_type.value if isinstance(alert_type, AlertType) else str(alert_type)
+            folder_name = _ALERT_TYPE_FOLDER.get(raw_type, raw_type)
             target_dir = self._camera_snapshot_base / folder_name
         else:
-            target_dir = self.snapshots_dir
+            target_dir = self._camera_snapshot_base
 
         target_dir.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")

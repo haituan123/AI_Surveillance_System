@@ -115,6 +115,7 @@ def annotate_frame(
     *,
     member_names: dict[int, str] | None = None,
     restricted_zones: list[RestrictedZone] | None = None,
+    threat_events: list | None = None,
 ) -> np.ndarray:
     annotated = frame_bgr.copy()
     names = member_names or {}
