@@ -285,6 +285,11 @@ class LiveSurveillanceManager:
 
         try:
             runtime = self.runtime_factory(connection)
+            camera_row = connection.execute(
+                "SELECT name FROM cameras WHERE id = ?",
+                (camera_id,),
+            ).fetchone()
+            camera_name = str(camera_row["name"]) if camera_row is not None else ""
             zone_service = ZoneService(connection)
             restricted_zones = zone_service.list_active_restricted_zones(
                 camera_id
@@ -294,6 +299,7 @@ class LiveSurveillanceManager:
                 session_id,
                 camera_id,
                 restricted_zones,
+                camera_name,
             )
             if self.live_qa_analysis_fps > 0:
                 try:
@@ -464,11 +470,13 @@ class LiveSurveillanceManager:
         session_id: int,
         camera_id: int,
         restricted_zones: list[RestrictedZone] | None = None,
+        camera_name: str = "",
     ) -> LiveEventRecorder:
         return LiveEventRecorder(
             connection,
             session_id=session_id,
             camera_id=camera_id,
+            camera_name=camera_name,
             restricted_zones=restricted_zones,
         )
 

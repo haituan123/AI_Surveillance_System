@@ -1,3 +1,4 @@
+import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -11,6 +12,7 @@ from backend.ai.contracts import FrameAnalysis, TrackAnalysis
 from backend.ai.threat_detector import ThreatAndObjectDetector
 from backend.app.config import (
     ALERT_COOLDOWN_SECONDS,
+    LIVE_SNAPSHOTS_DIR,
     RESTRICTED_ZONE_ALERT_COOLDOWN_SECONDS,
     RESTRICTED_ZONE_DWELL_SECONDS,
     SNAPSHOTS_DIR,
@@ -19,6 +21,29 @@ from backend.app.config import (
 )
 from backend.app.models import AlertType, DetectionStatus
 from backend.services.zone_service import RestrictedZone
+
+
+# Mapping AlertType → subfolder name inside each camera directory
+_ALERT_TYPE_FOLDER: dict[str, str] = {
+    AlertType.UNKNOWN_PERSON.value: "known",
+    AlertType.RESTRICTED_AREA.value: "restricted_area",
+    AlertType.LOITERING.value: "loitering",
+    AlertType.KNIFE_THREAT.value: "knife_threat",
+    AlertType.WEAPON_DRAWN.value: "weapon_drawn",
+    AlertType.FIRE_SMOKE.value: "fire_smoke",
+    AlertType.THEFT.value: "theft",
+    AlertType.VIOLENCE.value: "violence",
+    "fighting": "fighting",
+    "robbery_motorbike": "motorcycle_robbery",
+    "robbery_backpack": "bag_robbery",
+    "robbery_phone": "phone_robbery",
+}
+
+
+def _sanitize_camera_name(name: str) -> str:
+    """Convert camera name to a safe filesystem directory name."""
+    sanitized = re.sub(r"[^\w\-. ]", "_", name).strip()
+    return sanitized or "unnamed_camera"
 
 
 @dataclass
@@ -56,7 +81,9 @@ class LiveEventRecorder:
         *,
         session_id: int,
         camera_id: int,
+        camera_name: str = "",
         snapshots_dir: Path = SNAPSHOTS_DIR,
+        live_snapshots_dir: Path = LIVE_SNAPSHOTS_DIR,
         unknown_confirmation_frames: int = UNKNOWN_CONFIRMATION_FRAMES,
         alert_cooldown_seconds: float = ALERT_COOLDOWN_SECONDS,
         restricted_zones: list[RestrictedZone] | None = None,
@@ -76,7 +103,9 @@ class LiveEventRecorder:
         self.connection = connection
         self.session_id = session_id
         self.camera_id = camera_id
+        self.camera_name = camera_name
         self.snapshots_dir = snapshots_dir
+        self.live_snapshots_dir = live_snapshots_dir
         self.unknown_confirmation_frames = unknown_confirmation_frames
         self.alert_cooldown_seconds = alert_cooldown_seconds
         self.restricted_zones = restricted_zones or []
@@ -86,6 +115,13 @@ class LiveEventRecorder:
         )
         self.track_state_ttl_seconds = max(alert_cooldown_seconds, 1.0)
         self._track_states: dict[int, _TrackEventState] = {}
+
+        # Pre-compute the camera-specific snapshot base directory
+        self._camera_snapshot_base = (
+            self.live_snapshots_dir / _sanitize_camera_name(self.camera_name)
+            if self.camera_name
+            else self.snapshots_dir
+        )
 
     def process(
         self,
@@ -163,12 +199,17 @@ class LiveEventRecorder:
         if not pending_logs:
             return []
 
-        snapshot_path = None
+        # Group alerts by type to save snapshots into type-specific folders
+        snapshot_by_type: dict[str, str] = {}
         if pending_alerts:
-            snapshot_path = self._save_snapshot(
-                annotated_frame_jpeg,
-                analysis,
-            )
+            for _, alert_type, _ in pending_alerts:
+                type_key = alert_type.value
+                if type_key not in snapshot_by_type:
+                    snapshot_by_type[type_key] = self._save_snapshot(
+                        annotated_frame_jpeg,
+                        analysis,
+                        alert_type=alert_type,
+                    )
 
         persisted_alerts: list[PersistedAlertEvent] = []
         detected_at = datetime.now(timezone.utc).isoformat()
@@ -183,10 +224,14 @@ class LiveEventRecorder:
                     self._insert_detection_log(track, None, detected_at)
                     continue
 
-                if snapshot_path is None:
+                if not snapshot_by_type:
                     continue
 
                 for _, alert_type, message in track_alerts:
+                    type_key = alert_type.value
+                    snapshot_path = snapshot_by_type.get(type_key)
+                    if snapshot_path is None:
+                        continue
                     detection_log_id = self._insert_detection_log(
                         track,
                         snapshot_path,
@@ -231,8 +276,8 @@ class LiveEventRecorder:
             self.connection.commit()
         except Exception:
             self.connection.rollback()
-            if snapshot_path is not None:
-                self._delete_snapshot(snapshot_path)
+            for sp in snapshot_by_type.values():
+                self._delete_snapshot(sp)
             raise
 
         for track in pending_logs:
@@ -391,16 +436,28 @@ class LiveEventRecorder:
         self,
         content: bytes,
         analysis: FrameAnalysis,
+        *,
+        alert_type: AlertType | None = None,
     ) -> str:
         if not content:
             raise ValueError("Annotated snapshot cannot be empty")
-        self.snapshots_dir.mkdir(parents=True, exist_ok=True)
+
+        # Determine target directory based on camera name and alert type
+        if self.camera_name and alert_type is not None:
+            folder_name = _ALERT_TYPE_FOLDER.get(
+                alert_type.value, alert_type.value,
+            )
+            target_dir = self._camera_snapshot_base / folder_name
+        else:
+            target_dir = self.snapshots_dir
+
+        target_dir.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         filename = (
             f"session_{self.session_id}_frame_{analysis.frame_index}_"
             f"{timestamp}_{uuid4().hex}.jpg"
         )
-        target = self.snapshots_dir / filename
+        target = target_dir / filename
         temporary = target.with_suffix(".tmp")
         try:
             temporary.write_bytes(content)

@@ -286,6 +286,22 @@ class QAService:
                 key: [row for context in contexts for row in context.get(key, [])]
                 for key in ("entities", "threats", "security_events", "alerts")
             }
+            merged_tracked = []
+            merged_known_members = []
+            max_conc = 0
+            for ctx in contexts:
+                vps = ctx.get("video_people_summary", {})
+                merged_tracked.extend(vps.get("tracked_people", []))
+                for m in vps.get("known_members", []):
+                    if m not in merged_known_members:
+                        merged_known_members.append(m)
+                max_conc = max(max_conc, int(vps.get("max_concurrent_people", 0) or 0))
+            context_data["video_people_summary"] = {
+                "total_tracked_people": len(merged_tracked),
+                "max_concurrent_people": max_conc or len(merged_tracked),
+                "known_members": merged_known_members,
+                "tracked_people": merged_tracked,
+            }
         else:
             context_data = self._gather_surveillance_context(
                 camera_id=request.camera_id,
@@ -696,8 +712,7 @@ class QAService:
                     MIN(vf.timestamp_seconds) as first_seen_seconds,
                     MAX(vf.timestamp_seconds) as last_seen_seconds,
                     GROUP_CONCAT(DISTINCT de.clothing_top_color) as top_colors,
-                    GROUP_CONCAT(DISTINCT de.clothing_bottom_color) as bottom_colors,
-                    GROUP_CONCAT(DISTINCT de.accessories_json) as raw_accessories
+                    GROUP_CONCAT(DISTINCT de.clothing_bottom_color) as bottom_colors
                 FROM detected_entities de
                 JOIN video_frames vf ON de.frame_id = vf.id
                 LEFT JOIN people p ON de.member_id = p.id
@@ -706,20 +721,30 @@ class QAService:
                 ORDER BY de.track_id
             """
             track_rows = self.connection.execute(track_sql, params).fetchall()
+            acc_rows = self.connection.execute(
+                f"""
+                SELECT DISTINCT de.track_id, de.accessories_json
+                FROM detected_entities de
+                JOIN video_frames vf ON de.frame_id = vf.id
+                {where_clause} AND de.entity_type = 'person' AND de.accessories_json IS NOT NULL
+                """,
+                params,
+            ).fetchall()
+            acc_by_track: dict[Any, set[str]] = {}
+            for ar in acc_rows:
+                try:
+                    parsed = json.loads(ar["accessories_json"]) if isinstance(ar["accessories_json"], str) else ar["accessories_json"]
+                    if isinstance(parsed, list):
+                        for item in parsed:
+                            if isinstance(item, dict) and "label" in item:
+                                acc_by_track.setdefault(ar["track_id"], set()).add(item["label"])
+                except Exception:
+                    pass
+
             for r in track_rows:
                 t_id = r["track_id"]
                 m_name = r["member_name"]
-                acc_labels = set()
-                if r["raw_accessories"]:
-                    for chunk in r["raw_accessories"].split(";"):
-                        try:
-                            parsed = json.loads(chunk) if isinstance(chunk, str) else chunk
-                            if isinstance(parsed, list):
-                                for item in parsed:
-                                    if isinstance(item, dict) and "label" in item:
-                                        acc_labels.add(item["label"])
-                        except Exception:
-                            pass
+                acc_labels = sorted(acc_by_track.get(t_id, set()))
                 people_summary.append({
                     "track_id": t_id,
                     "identity_name": m_name if m_name else "Người chưa xác định danh tính (Unknown)",
@@ -727,7 +752,7 @@ class QAService:
                     "is_registered_member": bool(m_name),
                     "clothing_top_color": r["top_colors"] or "unknown",
                     "clothing_bottom_color": r["bottom_colors"] or "unknown",
-                    "accessories": list(acc_labels),
+                    "accessories": acc_labels,
                     "first_seen_seconds": float(r["first_seen_seconds"] or 0.0),
                     "last_seen_seconds": float(r["last_seen_seconds"] or 0.0),
                     "total_frames_tracked": int(r["appearance_count"] or 0),
@@ -1560,8 +1585,77 @@ OUTPUT FORMAT: You MUST return ONLY a valid JSON object with NO markdown ticks, 
                         "evidences": [],
                     }
             else:
-                # Hỏi màu áo chung
+                # Hỏi màu áo quần chung
                 if person_entities:
+                    acc_vn_local = {
+                        "glasses": "kính mắt",
+                        "eyeglasses": "kính mắt",
+                        "sunglasses": "kính râm",
+                        "backpack": "ba lô",
+                        "handbag": "túi xách",
+                        "bag": "túi",
+                        "hat": "mũ",
+                        "helmet": "mũ bảo hiểm",
+                    }
+                    asks_for_acc = any(w in q_lower for w in ["kính", "phụ kiện", "đeo", "balo", "túi", "nón", "mũ"])
+
+                    if asks_for_trousers and asks_for_shirt:
+                        # Distinguish top and bottom colors per person/member
+                        summary_parts = []
+                        evidences = []
+                        grouped_by_member: dict[str, list[dict[str, Any]]] = {}
+                        for e in person_entities:
+                            key = str(e.get("member_name") or f"track_{e.get('track_id', 0)}")
+                            grouped_by_member.setdefault(key, []).append(e)
+
+                        for key, group in grouped_by_member.items():
+                            min_t = min(e.get("timestamp_seconds", 0.0) for e in group)
+                            max_t = max(e.get("timestamp_seconds", 0.0) for e in group)
+                            member = group[0].get("member_name")
+                            who = f"{member} " if member else "người xuất hiện "
+                            tops = list(dict.fromkeys([
+                                color_vn_names.get(e.get("clothing_top_color"), e.get("clothing_top_color"))
+                                for e in group if e.get("clothing_top_color") not in (None, "", "unknown")
+                            ]))
+                            bots = list(dict.fromkeys([
+                                color_vn_names.get(e.get("clothing_bottom_color"), e.get("clothing_bottom_color"))
+                                for e in group if e.get("clothing_bottom_color") not in (None, "", "unknown")
+                            ]))
+                            accs = list(dict.fromkeys([
+                                acc_vn_local.get(str(a.get("label", "")).lower(), str(a.get("label", "")))
+                                for e in group for a in parse_accessories(e) if a.get("label")
+                            ]))
+                            clothes_parts = []
+                            if tops:
+                                clothes_parts.append(f"áo {', '.join(tops)}")
+                            if bots:
+                                clothes_parts.append(f"quần {', '.join(bots)}")
+                            clothes_str = ", ".join(clothes_parts) if clothes_parts else "chưa rõ màu trang phục"
+                            acc_str = f", có đeo {', '.join(accs)}" if (accs and asks_for_acc) or accs else ""
+                            t_desc = f"tại {min_t:.2f}s" if abs(min_t - max_t) < 0.5 else f"từ {min_t:.2f}s đến {max_t:.2f}s"
+                            summary_parts.append(f"{who}mặc {clothes_str}{acc_str} ({t_desc})")
+
+                            ent = group[0]
+                            evidences.append({
+                                "frame_id": ent.get("frame_id"),
+                                "start_timestamp": min_t,
+                                "end_timestamp": min_t + 2.0,
+                                "snapshot_path": ent.get("frame_path", ""),
+                                "highlight_bbox": parse_bbox(ent),
+                                "explanation_vi": f"{who.strip() or 'Người'} mặc {clothes_str}{acc_str}",
+                                "event_type": "clothing_attribute",
+                                "detected_label": f"clothing_{tops[0] if tops else 'unknown'}_{bots[0] if bots else 'unknown'}",
+                                "confidence": ent.get("confidence"),
+                            })
+
+                        return {
+                            "translated_query_en": f"What clothing colors and accessories are people wearing: {user_question}?",
+                            "question_type": QAQuestionType.ATTRIBUTE,
+                            "reasoning_en": f"Identified top/bottom clothing colors and accessories for {len(grouped_by_member)} person(s).",
+                            "response_vi": f"Trong video ghi nhận: {'; '.join(summary_parts)}.",
+                            "evidences": evidences,
+                        }
+
                     color_groups: dict[str, list[dict[str, Any]]] = {}
                     for e in person_entities:
                         for color in entity_colors(e):
@@ -1851,7 +1945,7 @@ OUTPUT FORMAT: You MUST return ONLY a valid JSON object with NO markdown ticks, 
                     first_t = float(p.get("first_seen_seconds", 0.0))
                     last_t = float(p.get("last_seen_seconds", first_t))
                     time_desc = f"tại {first_t:.2f}s" if abs(first_t - last_t) < 0.5 else f"từ mốc {first_t:.2f}s đến {last_t:.2f}s"
-                    resp = f"Người xuất hiện trong video được hệ thống nhận diện là **{', '.join(known_members)}** (đã có hồ sơ danh tính trong cơ sở dữ liệu hệ thống). Đối tượng mặc áo màu {top_c}, quần màu {bot_c}{acc_desc}, xuất hiện {time_desc}."
+                    resp = f"Người xuất hiện trong video được hệ thống nhận diện là **{', '.join(known_members)}** (đã có hồ sơ danh tính trong cơ sở dữ liệu hệ thống). Đối tượng mặc áo {top_c}, quần {bot_c}{acc_desc}, xuất hiện {time_desc}."
                 elif person_entities:
                     timestamps = [e.get("timestamp_seconds", 0.0) for e in person_entities]
                     min_t, max_t = min(timestamps), max(timestamps)
