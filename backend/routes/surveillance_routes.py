@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi.responses import StreamingResponse
 
 from backend.app.schemas import (
     LatestFrameAnalysis,
@@ -128,5 +129,27 @@ def get_latest_frame(
     return Response(
         content=frame,
         media_type="image/jpeg",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.get("/live/stream")
+@router.get("/stream")
+def stream_live_frames(
+    manager: LiveSurveillanceManager = Depends(get_surveillance_manager),
+):
+    def _mjpeg_generator():
+        while manager.status().running:
+            frame = manager.wait_for_next_frame(timeout=0.5)
+            if frame is None:
+                continue
+            yield (
+                b"--frame\r\n"
+                b"Content-Type: image/jpeg\r\n\r\n" + frame + b"\r\n"
+            )
+
+    return StreamingResponse(
+        _mjpeg_generator(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
         headers={"Cache-Control": "no-store"},
     )

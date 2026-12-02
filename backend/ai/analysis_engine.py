@@ -180,6 +180,30 @@ def annotate_frame(
             2,
             cv2.LINE_AA,
         )
+
+    for threat in threat_events or ():
+        box = getattr(threat, "bounding_box", None)
+        if box is None:
+            continue
+        t_type = getattr(threat.threat_type, "value", str(threat.threat_type))
+        t_label = f"{t_type} {threat.confidence:.2f}"
+        cv2.rectangle(
+            annotated,
+            (box.x1, box.y1),
+            (box.x2, box.y2),
+            (0, 0, 255),
+            2,
+        )
+        cv2.putText(
+            annotated,
+            t_label,
+            (box.x1, max(20, box.y1 - 10)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (0, 0, 255),
+            2,
+            cv2.LINE_AA,
+        )
     return annotated
 
 

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -44,6 +45,8 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
   VideoAnalysisResultsModel? _videoResults;
   Timer? _liveTimer;
   Timer? _videoTimer;
+  HttpClient? _mjpegClient;
+  bool _mjpegActive = false;
   bool _livePollInFlight = false;
   bool _videoPollInFlight = false;
   int _livePollFailures = 0;
@@ -249,9 +252,71 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
     });
   }
 
+  void _stopMjpegStream() {
+    _mjpegActive = false;
+    _mjpegClient?.close(force: true);
+    _mjpegClient = null;
+  }
+
+  Future<void> _startMjpegStream() async {
+    if (_mjpegActive) return;
+    _mjpegActive = true;
+    final client = HttpClient();
+    _mjpegClient = client;
+    try {
+      final request = await client.getUrl(
+        Uri.parse('${ApiConfig.baseUrl}/surveillance/live/stream'),
+      );
+      final response = await request.close();
+      final buffer = <int>[];
+      await for (final chunk in response) {
+        if (!_mjpegActive || !mounted) break;
+        buffer.addAll(chunk);
+        while (true) {
+          int start = -1;
+          for (int i = 0; i < buffer.length - 1; i++) {
+            if (buffer[i] == 0xFF && buffer[i + 1] == 0xD8) {
+              start = i;
+              break;
+            }
+          }
+          if (start == -1) {
+            if (buffer.length > 65536) buffer.clear();
+            break;
+          }
+          int end = -1;
+          for (int i = start + 2; i < buffer.length - 1; i++) {
+            if (buffer[i] == 0xFF && buffer[i + 1] == 0xD9) {
+              end = i + 2;
+              break;
+            }
+          }
+          if (end == -1) {
+            if (start > 0) buffer.removeRange(0, start);
+            break;
+          }
+          final frameBytes = Uint8List.fromList(buffer.sublist(start, end));
+          buffer.removeRange(0, end);
+          if (mounted) {
+            setState(() => _frame = frameBytes);
+          }
+        }
+      }
+    } catch (_) {
+      // Stream closed or interrupted; polling status will handle state.
+    } finally {
+      _mjpegActive = false;
+      client.close(force: true);
+      if (_mjpegClient == client) {
+        _mjpegClient = null;
+      }
+    }
+  }
+
   void _startLivePolling() {
     _liveTimer?.cancel();
     _pollLive();
+    _startMjpegStream();
     _liveTimer = Timer.periodic(
       const Duration(milliseconds: 700),
       (_) => _pollLive(),
@@ -264,10 +329,11 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
     try {
       final status = await _service.surveillanceStatus();
       LatestAnalysisModel? latest;
-      Uint8List? frame;
       if (status.running) {
         latest = await _service.latestAnalysis();
-        frame = await _service.liveFrame();
+        if (!_mjpegActive) {
+          _startMjpegStream();
+        }
       }
       if (!mounted) return;
       setState(() {
@@ -276,8 +342,8 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
         if (latest != null) {
           _latest = latest;
         }
-        if (frame != null) _frame = frame;
         if (!status.running) {
+          _stopMjpegStream();
           _latest = null;
           _frame = null;
         }

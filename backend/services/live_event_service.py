@@ -168,6 +168,7 @@ class LiveEventRecorder:
         )
         self.track_state_ttl_seconds = max(alert_cooldown_seconds, 1.0)
         self._track_states: dict[int, _TrackEventState] = {}
+        self._threat_last_alert_at: dict[str, float] = {}
 
         # Pre-compute and initialize the camera-specific snapshot base directory
         self._camera_snapshot_base = camera_snapshot_dir(
@@ -530,3 +531,84 @@ class LiveEventRecorder:
                 path.unlink()
         except OSError:
             pass
+
+    def process_threats(
+        self,
+        threat_events: list,
+        analysis: FrameAnalysis,
+        annotated_frame_jpeg: bytes,
+    ) -> list[int]:
+        """Persist live VideoMAE / YOLO threat alerts into per-camera alert folders."""
+        if not threat_events or not annotated_frame_jpeg:
+            return []
+
+        _THREAT_TO_ALERT: dict[str, AlertType] = {
+            "knife_threat": AlertType.KNIFE_THREAT,
+            "weapon_drawn": AlertType.WEAPON_DRAWN,
+            "shooting": AlertType.WEAPON_DRAWN,
+            "fire_smoke": AlertType.FIRE_SMOKE,
+            "theft": AlertType.THEFT,
+            "robbery_motorbike": AlertType.THEFT,
+            "robbery_backpack": AlertType.THEFT,
+            "robbery_phone": AlertType.THEFT,
+            "violence": AlertType.VIOLENCE,
+            "fighting": AlertType.VIOLENCE,
+        }
+
+        now_ts = analysis.timestamp_seconds
+        pending: list[tuple[str, AlertType, float, str]] = []
+        for threat in threat_events:
+            raw_type = getattr(threat.threat_type, "value", str(threat.threat_type))
+            alert_type = _THREAT_TO_ALERT.get(raw_type)
+            if alert_type is None:
+                continue
+            last_at = self._threat_last_alert_at.get(raw_type)
+            if last_at is not None and now_ts - last_at < self.alert_cooldown_seconds:
+                continue
+            self._threat_last_alert_at[raw_type] = now_ts
+            msg = str(getattr(threat, "description_en", "") or raw_type)
+            pending.append((raw_type, alert_type, float(threat.confidence), msg))
+
+        if not pending:
+            return []
+
+        detected_at = datetime.now(timezone.utc).isoformat()
+        snapshot_by_raw_type: dict[str, str] = {}
+        alert_ids: list[int] = []
+        try:
+            for raw_type, _, _, _ in pending:
+                if raw_type not in snapshot_by_raw_type:
+                    snapshot_by_raw_type[raw_type] = self._save_snapshot(
+                        annotated_frame_jpeg,
+                        analysis,
+                        alert_type=raw_type,
+                    )
+            for raw_type, alert_type, conf, msg in pending:
+                cursor = self.connection.execute(
+                    """
+                    INSERT INTO alerts (
+                        session_id, camera_id, detection_log_id, member_id,
+                        alert_type, message, confidence, snapshot_path, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        self.session_id,
+                        self.camera_id,
+                        None,
+                        None,
+                        alert_type.value,
+                        msg,
+                        conf,
+                        snapshot_by_raw_type[raw_type],
+                        detected_at,
+                    ),
+                )
+                alert_ids.append(int(cursor.lastrowid))
+            self.connection.commit()
+        except Exception:
+            self.connection.rollback()
+            for sp in snapshot_by_raw_type.values():
+                self._delete_snapshot(sp)
+            raise
+        return alert_ids
