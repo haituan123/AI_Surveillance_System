@@ -2439,12 +2439,12 @@ class _QAVideoPlayerCardState extends State<_QAVideoPlayerCard> {
       PageRouteBuilder<void>(
         opaque: true,
         transitionDuration: const Duration(milliseconds: 180),
-        pageBuilder: (_, __, ___) => _FullscreenVideoPage(
+        pageBuilder: (_, _, _) => _FullscreenVideoPage(
           player: _player,
           controller: _controller,
           title: widget.displayName,
         ),
-        transitionsBuilder: (_, animation, __, child) =>
+        transitionsBuilder: (_, animation, _, child) =>
             FadeTransition(opacity: animation, child: child),
       ),
     );
