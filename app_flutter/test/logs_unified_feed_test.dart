@@ -39,7 +39,15 @@ void main() {
               '"confidence":0.87,"detected_label":"person",'
               '"actor_track_ids":[3,8],"status":"open",'
               '"snapshot_url":"/logs/security-events/3/snapshot",'
-              '"created_at":"2026-11-19T08:02:00Z"}]',
+              '"created_at":"2026-11-19T08:02:00Z"},'
+              '{"id":4,"source_id":"qa-fire","source_type":"qa_video",'
+              '"source_name":"fire.mp4","event_type":"fire_smoke",'
+              '"start_timestamp":2,"end_timestamp":3,"confidence":0.8,"status":"open",'
+              '"created_at":"2026-11-19T07:59:00Z"},'
+              '{"id":5,"source_id":"live_session_3","source_type":"camera",'
+              '"source_name":"Lobby camera","event_type":"fighting",'
+              '"start_timestamp":12,"end_timestamp":14,"confidence":0.8,"status":"open",'
+              '"created_at":"2026-11-19T07:58:00Z"}]',
               200,
             );
         }
@@ -67,10 +75,12 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      final board = find.byKey(const ValueKey('logs-board'));
+      expect(tester.getBottomLeft(board).dy, closeTo(900 - 32, 1));
       expect(find.byType(TabBar), findsNothing);
       expect(find.text('DETECTION LOG'), findsOneWidget);
       expect(find.text('ALERT'), findsOneWidget);
-      expect(find.text('UPLOADED VIDEO EVENT'), findsOneWidget);
+      expect(find.text('UPLOADED VIDEO EVENT'), findsWidgets);
       expect(find.textContaining('fight.mp4'), findsOneWidget);
       expect(
         find.byKey(const ValueKey('security-filter-restrictedArea')),
@@ -82,11 +92,71 @@ void main() {
         findsOneWidget,
       );
 
-      final videoTop = tester.getTopLeft(find.text('UPLOADED VIDEO EVENT')).dy;
+      final videoTop = tester
+          .getTopLeft(find.byKey(const ValueKey('unified-securityEvent-3')))
+          .dy;
       final alertTop = tester.getTopLeft(find.text('ALERT')).dy;
       final detectionTop = tester.getTopLeft(find.text('DETECTION LOG')).dy;
       expect(videoTop, lessThan(alertTop));
       expect(alertTop, lessThan(detectionTop));
+
+      expect(find.text('Delete all logs'), findsNothing);
+      final knownFilter = find.byKey(
+        const ValueKey('security-filter-knownPerson'),
+      );
+      final unknownFilter = find.byKey(
+        const ValueKey('security-filter-unknownPerson'),
+      );
+      expect(knownFilter, findsOneWidget);
+      expect(unknownFilter, findsOneWidget);
+      await tester.tap(knownFilter);
+      await tester.pumpAndSettle();
+      await tester.tap(unknownFilter);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('logs-source-uploaded')));
+      await tester.pumpAndSettle();
+      expect(knownFilter, findsNothing);
+      expect(unknownFilter, findsNothing);
+      expect(find.text('DETECTION LOG'), findsNothing);
+      expect(find.text('ALERT'), findsNothing);
+      expect(find.text('LIVE SECURITY EVENT'), findsNothing);
+      expect(find.textContaining('fire.mp4'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('security-filter-fighting')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('fire.mp4'), findsNothing);
+      expect(
+        find.byKey(const ValueKey('unified-securityEvent-3')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const ValueKey('logs-video-filter')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('fire.mp4').last);
+      await tester.pumpAndSettle();
+      expect(find.text('No matching security activity'), findsOneWidget);
+      await tester.tap(find.text('All events'));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('unified-securityEvent-4')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('unified-securityEvent-3')),
+        findsNothing,
+      );
+
+      await tester.tap(find.byKey(const ValueKey('logs-source-live')));
+      await tester.pumpAndSettle();
+      expect(knownFilter, findsOneWidget);
+      expect(unknownFilter, findsOneWidget);
+      expect(find.text('UPLOADED VIDEO EVENT'), findsNothing);
+      expect(find.text('LIVE SECURITY EVENT'), findsOneWidget);
+      expect(find.text('Delete all logs'), findsOneWidget);
+      expect(tester.getBottomLeft(board).dy, closeTo(900 - 32, 1));
+
+      tester.view.physicalSize = const Size(1200, 1100);
+      await tester.pumpAndSettle();
+      expect(tester.getBottomLeft(board).dy, closeTo(1100 - 32, 1));
 
       await tester.pumpWidget(const SizedBox.shrink());
     },
@@ -163,13 +233,15 @@ void main() {
     );
     await tester.pumpAndSettle();
 
+    await tester.tap(find.byKey(const ValueKey('logs-source-live')));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Delete all logs'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Delete'));
     await tester.pumpAndSettle();
 
     expect(logDeleteCalls, 1);
-    expect(find.text('Detection logs (0)'), findsOneWidget);
+    expect(find.text('DETECTION LOG'), findsNothing);
 
     await tester.tap(find.text('Delete all alerts'));
     await tester.pumpAndSettle();
@@ -177,7 +249,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(alertDeleteCalls, 1);
-    expect(find.text('Alerts (0)'), findsOneWidget);
+    expect(find.text('ALERT'), findsNothing);
 
     await tester.pumpWidget(const SizedBox.shrink());
   });
