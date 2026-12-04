@@ -1,4 +1,4 @@
-﻿import 'dart:async';
+import 'dart:async';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart' hide Text;
@@ -45,6 +45,8 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
   bool _loadingConversations = false;
   bool _loadingMessages = false;
   bool _sending = false;
+  String? _pendingQuestion;
+  int? _pendingConversationId;
   bool _uploadingVideo = false;
   bool _startingLive = false;
   bool _showHistory = false;
@@ -92,12 +94,11 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
   }
 
   Future<void> _pollVideoStatuses() async {
-    if (_selectedConversation == null) return;
+    final conversationId = _selectedConversation?.id;
+    if (conversationId == null) return;
     try {
-      final videos = await _qaService.listUploadedVideos(
-        _selectedConversation!.id,
-      );
-      if (!mounted) return;
+      final videos = await _qaService.listUploadedVideos(conversationId);
+      if (!mounted || _selectedConversation?.id != conversationId) return;
       setState(() {
         _uploadedVideos = videos;
         final lastPage = videos.isEmpty ? 0 : (videos.length - 1) ~/ 4;
@@ -182,6 +183,7 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
 
     try {
       final detail = await _qaService.getConversationDetail(conv.id);
+      if (!mounted || _selectedConversation?.id != conv.id) return;
       setState(() {
         _messages = detail.messages;
         _uploadedVideos = detail.uploadedVideos;
@@ -195,6 +197,7 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
       _checkAndStartPolling();
       _scrollToBottom();
     } catch (e) {
+      if (!mounted || _selectedConversation?.id != conv.id) return;
       setState(() {
         _errorMessage = 'Không thể tải tin nhắn: $e';
         _loadingMessages = false;
@@ -310,7 +313,7 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
 
       setState(() {
         _uploadedVideos.insert(0, uploaded);
-        _selectedScope = uploaded.videoId;
+        if (_selectedScope != 'all') _selectedScope = uploaded.videoId;
         _videoPage = 0;
         _showVideoRail = true;
         _uploadingVideo = false;
@@ -383,7 +386,6 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
         if (idx != -1) {
           _uploadedVideos[idx] = updated;
         }
-        _selectedScope = video.videoId;
       });
       _showSnackBar('Đang bắt đầu xử lý lại video "${video.filename}"...');
       _checkAndStartPolling();
@@ -407,13 +409,17 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
 
     setState(() {
       _sending = true;
+      _pendingQuestion = text;
+      _pendingConversationId = _selectedConversation?.id;
       _errorMessage = null;
     });
+    final conversationId = _pendingConversationId;
+    _scrollToBottom();
 
     try {
       final responseMessage = await _qaService.askQuestion(
         question: text,
-        conversationId: _selectedConversation?.id,
+        conversationId: conversationId,
         cameraId: _selectedScope == _liveScope ? _liveStatus?.cameraId : null,
         sessionOrVideoId: _selectedScope == _liveScope
             ? _liveSessionSourceId
@@ -426,15 +432,24 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
         responseLanguage: context.appSettings.isVietnamese ? 'vi' : 'en',
       );
 
+      if (!mounted) return;
       setState(() {
-        _messages.add(responseMessage);
+        if (_selectedConversation?.id == conversationId) {
+          _messages = [..._messages, responseMessage];
+        }
+        _pendingQuestion = null;
         _sending = false;
       });
       _scrollToBottom();
       _loadConversations();
     } catch (e) {
+      if (!mounted) return;
       setState(() {
-        _errorMessage = 'Lỗi truy vấn AI: $e';
+        if (_selectedConversation?.id == conversationId) {
+          _errorMessage = 'Lỗi truy vấn AI: $e';
+          if (_questionController.text.isEmpty) _questionController.text = text;
+        }
+        _pendingQuestion = null;
         _sending = false;
       });
     }
@@ -941,15 +956,32 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
     return null;
   }
 
-  void _focusEvidence(QAEvidenceModel evidence) {
+  Future<void> _focusEvidence(QAEvidenceModel evidence) async {
     final sourceId =
         evidence.sourceVideoId ??
         (_selectedScope == 'all' ? null : _selectedScope);
     if (sourceId?.startsWith('live_session_') == true) {
-      setState(() {
-        _selectedScope = _liveScope;
-        _showVideoRail = true;
-      });
+      if (_selectedScope == _liveScope) {
+        setState(() => _showVideoRail = true);
+      } else {
+        await showDialog<void>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+            content: SizedBox(
+              width: 560,
+              child: _hasActiveLiveSource
+                  ? _buildLivePreview(height: 300)
+                  : Text('Livestream is stopped'),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: Text('Đóng'),
+              ),
+            ],
+          ),
+        );
+      }
       return;
     }
     final source = _videoForId(sourceId);
@@ -957,18 +989,41 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
       _showSnackBar('Không xác định được video nguồn của bằng chứng này.');
       return;
     }
-    setState(() {
-      _selectedScope = source.videoId;
-      _showVideoRail = true;
-    });
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      final railState = _videoKey('rail_${source.videoId}').currentState;
-      final gridState = _videoKey('grid_${source.videoId}').currentState;
-      final fallbackState = _videoKey(source.videoId).currentState;
-      (railState ?? gridState ?? fallbackState)?.seekTo(
-        Duration(milliseconds: (evidence.startTimestamp * 1000).round()),
-      );
-    });
+    // Previewing evidence must never change which videos the chat queries.
+    final position = Duration(
+      milliseconds: (evidence.startTimestamp * 1000).round(),
+    );
+    final player =
+        _videoKey('rail_${source.videoId}').currentState ??
+        _videoKey('grid_${source.videoId}').currentState;
+    if (player != null && _selectedScope == source.videoId) {
+      await player.seekTo(position);
+      return;
+    }
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        content: SizedBox(
+          width: 640,
+          child: AspectRatio(
+            aspectRatio: 16 / 9,
+            child: _QAVideoPlayerCard(
+              video: source,
+              displayName: _videoDisplayName(source),
+              contentUrl: _qaService.videoContentUrl(source.videoId),
+              isQueryTarget: false,
+              startPosition: position,
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: Text('Đóng'),
+          ),
+        ],
+      ),
+    );
   }
 
   Widget _buildLivePreview({double? height}) {
@@ -1572,7 +1627,10 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
       return Center(child: CircularProgressIndicator());
     }
 
-    if (_messages.isEmpty) {
+    final pendingQuestion = _selectedConversation?.id == _pendingConversationId
+        ? _pendingQuestion
+        : null;
+    if (_messages.isEmpty && pendingQuestion == null) {
       return Center(
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
@@ -1604,11 +1662,53 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
     return ListView.builder(
       controller: _scrollController,
       padding: const EdgeInsets.all(16),
-      itemCount: _messages.length,
+      itemCount: _messages.length + (pendingQuestion == null ? 0 : 1),
       itemBuilder: (context, index) {
+        if (index == _messages.length) {
+          return Column(
+            children: [
+              _buildQuestionBubble(pendingQuestion!),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  const SizedBox.square(
+                    dimension: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                  const SizedBox(width: 10),
+                  Text(
+                    context.appSettings.isVietnamese
+                        ? 'Đang xem dữ liệu video…'
+                        : 'Reviewing the video evidence…',
+                  ),
+                ],
+              ),
+            ],
+          );
+        }
         final msg = _messages[index];
         return _buildMessageItem(msg);
       },
+    );
+  }
+
+  Widget _buildQuestionBubble(String question) {
+    return Align(
+      alignment: Alignment.centerRight,
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 600),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        decoration: BoxDecoration(
+          color: AppColors.teal,
+          borderRadius: BorderRadius.circular(
+            AppRadii.md,
+          ).copyWith(bottomRight: Radius.zero),
+        ),
+        child: Text(
+          question,
+          style: TextStyle(color: Colors.white, fontSize: 14),
+        ),
+      ),
     );
   }
 
@@ -1618,24 +1718,7 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // User Question Bubble (Right aligned)
-          Align(
-            alignment: Alignment.centerRight,
-            child: Container(
-              constraints: const BoxConstraints(maxWidth: 600),
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-              decoration: BoxDecoration(
-                color: AppColors.teal,
-                borderRadius: BorderRadius.circular(
-                  AppRadii.md,
-                ).copyWith(bottomRight: Radius.zero),
-              ),
-              child: Text(
-                msg.userQueryVi,
-                style: TextStyle(color: Colors.white, fontSize: 14),
-              ),
-            ),
-          ),
+          _buildQuestionBubble(msg.userQueryVi),
           const SizedBox(height: 10),
 
           // AI Response Card (Left aligned)
@@ -1659,121 +1742,28 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  // Type & Category Badge
-                  Row(
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 3,
-                        ),
-                        decoration: BoxDecoration(
-                          color: _getTypeColor(msg.questionType).withAlpha(35),
-                          borderRadius: BorderRadius.circular(AppRadii.sm),
-                        ),
-                        child: Text(
-                          _getTypeName(msg.questionType),
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w700,
-                            color: _getTypeColor(msg.questionType),
-                          ),
-                        ),
-                      ),
-                      const Spacer(),
-                      Text(
-                        msg.createdAt,
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: AppColors.textSubtle,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-
                   _buildResponseContent(msg),
 
-                  // Translation & Reasoning Accordion
-                  if (msg.reasoningEn != null &&
-                      msg.reasoningEn!.isNotEmpty) ...[
-                    const SizedBox(height: 10),
-                    Theme(
-                      data: Theme.of(
-                        context,
-                      ).copyWith(dividerColor: Colors.transparent),
-                      child: ExpansionTile(
-                        tilePadding: EdgeInsets.zero,
-                        title: Row(
-                          children: [
-                            Icon(
-                              Icons.translate,
-                              size: 14,
-                              color: AppColors.teal,
-                            ),
-                            SizedBox(width: 6),
-                            Text(
-                              'Chi tiết kỹ thuật',
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600,
-                                color: AppColors.teal,
-                              ),
-                            ),
-                          ],
-                        ),
-                        children: [
-                          Container(
-                            padding: const EdgeInsets.all(10),
-                            decoration: BoxDecoration(
-                              color: AppColors.surfaceSubtle,
-                              borderRadius: BorderRadius.circular(AppRadii.sm),
-                              border: Border.all(color: AppColors.border),
-                            ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  'Query EN: "${msg.translatedQueryEn}"',
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    fontStyle: FontStyle.italic,
-                                  ),
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  'Reasoning: ${msg.reasoningEn}',
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: AppColors.textMuted,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-
-                  // Evidences section (Timestamps & Snapshots)
                   if (msg.evidences.isNotEmpty) ...[
                     const SizedBox(height: 12),
-                    Text(
-                      'Bằng chứng theo thời gian',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w700,
-                        color: AppColors.textMuted,
+                    ExpansionTile(
+                      key: PageStorageKey('qa-evidence-${msg.id}'),
+                      initiallyExpanded: true,
+                      tilePadding: EdgeInsets.zero,
+                      title: Text(
+                        context.appSettings.isVietnamese
+                            ? 'Bằng chứng theo thời gian (${msg.evidences.length})'
+                            : 'Timeline evidence (${msg.evidences.length})',
                       ),
-                    ),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 12,
-                      runSpacing: 12,
-                      children: msg.evidences
-                          .map((ev) => _buildEvidenceCard(ev))
-                          .toList(),
+                      children: [
+                        Wrap(
+                          spacing: 12,
+                          runSpacing: 12,
+                          children: msg.evidences
+                              .map((ev) => _buildEvidenceCard(ev))
+                              .toList(),
+                        ),
+                      ],
                     ),
                   ],
                 ],
@@ -2075,12 +2065,14 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
                   children: [
                     Icon(Icons.timer_outlined, size: 12, color: Colors.white),
                     const SizedBox(width: 4),
-                    Text(
-                      'Mốc: ${ev.formattedTimeRange}',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 11,
-                        fontWeight: FontWeight.bold,
+                    Flexible(
+                      child: Text(
+                        'Mốc: ${ev.formattedTimeRange}',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 11,
+                          fontWeight: FontWeight.bold,
+                        ),
                       ),
                     ),
                   ],
@@ -2137,12 +2129,14 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
                     color: AppColors.teal,
                   ),
                   const SizedBox(width: 4),
-                  Text(
-                    'Mở video tại ${ev.formattedTimeRange}',
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: AppColors.teal,
-                      fontWeight: FontWeight.w600,
+                  Flexible(
+                    child: Text(
+                      'Mở video tại ${ev.formattedTimeRange}',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: AppColors.teal,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
                 ],
@@ -2257,40 +2251,6 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
       ),
     );
   }
-
-  Color _getTypeColor(String type) {
-    switch (type) {
-      case 'threat':
-        return AppColors.danger;
-      case 'object_reasoning':
-        return AppColors.teal;
-      case 'attribute':
-        return AppColors.warning;
-      case 'identity':
-        return AppColors.success;
-      default:
-        return AppColors.tealDark;
-    }
-  }
-
-  String _getTypeName(String type) {
-    switch (type) {
-      case 'threat':
-        return 'CẢNH BÁO NGUY HIỂM / VŨ KHÍ';
-      case 'object_reasoning':
-        return 'SUY LUẬN ĐỒ VẬT & TRỘM CẮP';
-      case 'attribute':
-        return 'NHẬN DẠNG MÀU ÁO & PHỤ KIỆN';
-      case 'identity':
-        return 'NHẬN DẠNG QUEN / LẠ';
-      case 'count':
-        return 'ĐẾM SỐ LƯỢNG NGƯỜI';
-      case 'temporal':
-        return 'ĐỊNH VỊ MỐC THỜI GIAN';
-      default:
-        return 'HỎI ĐÁP AN NINH';
-    }
-  }
 }
 
 class _EvidenceBadge extends StatelessWidget {
@@ -2339,14 +2299,16 @@ class _QAVideoPlayerCard extends StatefulWidget {
     required this.displayName,
     required this.contentUrl,
     required this.isQueryTarget,
-    required this.onSelectForQuery,
+    this.onSelectForQuery,
+    this.startPosition,
   });
 
   final QAUploadedVideoModel video;
   final String displayName;
   final String contentUrl;
   final bool isQueryTarget;
-  final VoidCallback onSelectForQuery;
+  final VoidCallback? onSelectForQuery;
+  final Duration? startPosition;
 
   @override
   State<_QAVideoPlayerCard> createState() => _QAVideoPlayerCardState();
@@ -2418,6 +2380,8 @@ class _QAVideoPlayerCardState extends State<_QAVideoPlayerCard> {
     });
     try {
       await _player.open(Media(widget.contentUrl), play: false);
+      final startPosition = widget.startPosition;
+      if (mounted && startPosition != null) await seekTo(startPosition);
       if (mounted) setState(() => _loading = false);
     } catch (e) {
       if (mounted) {
@@ -2527,7 +2491,7 @@ class _QAVideoPlayerCardState extends State<_QAVideoPlayerCard> {
                         ),
                       ),
                     )
-                  else
+                  else if (widget.onSelectForQuery != null)
                     IconButton(
                       onPressed: widget.onSelectForQuery,
                       tooltip: 'Chỉ hỏi trên video này',
@@ -2640,10 +2604,12 @@ class _QAVideoPlayerCardState extends State<_QAVideoPlayerCard> {
                                                       Colors.white24,
                                                   thumbColor: AppColors.teal,
                                                   overlayShape:
-                                                      SliderComponentShape.noOverlay,
+                                                      SliderComponentShape
+                                                          .noOverlay,
                                                 ),
                                                 child: Slider(
-                                                  value: _position.inMilliseconds
+                                                  value: _position
+                                                      .inMilliseconds
                                                       .clamp(
                                                         0,
                                                         _duration
@@ -2655,8 +2621,8 @@ class _QAVideoPlayerCardState extends State<_QAVideoPlayerCard> {
                                                   onChanged: (val) {
                                                     _player.seek(
                                                       Duration(
-                                                        milliseconds:
-                                                            val.round(),
+                                                        milliseconds: val
+                                                            .round(),
                                                       ),
                                                     );
                                                   },
@@ -2703,7 +2669,6 @@ class _QAVideoPlayerCardState extends State<_QAVideoPlayerCard> {
     );
   }
 }
-
 
 /// Màn hình xem video toàn màn hình (giống YouTube).
 class _FullscreenVideoPage extends StatefulWidget {
@@ -2923,8 +2888,9 @@ class _FullscreenVideoPageState extends State<_FullscreenVideoPage> {
                                                 inactiveTrackColor:
                                                     Colors.white24,
                                                 thumbColor: AppColors.teal,
-                                                overlayShape: SliderComponentShape
-                                                    .noOverlay,
+                                                overlayShape:
+                                                    SliderComponentShape
+                                                        .noOverlay,
                                               ),
                                               child: Slider(
                                                 value: position.inMilliseconds

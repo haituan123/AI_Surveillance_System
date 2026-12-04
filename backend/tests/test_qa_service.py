@@ -134,6 +134,10 @@ class GeminiReasoningTestCase(unittest.TestCase):
         prompt = request_payload["contents"][0]["parts"][0]["text"]
         self.assertIn('"conversation_title"', prompt)
         self.assertIn("concise 3-7 word conversation title", prompt)
+        self.assertIn("Detect the language of the latest question", prompt)
+        self.assertIn("The interface language is only a hint", prompt)
+        self.assertIn("Use recent_conversation to interpret follow-ups", prompt)
+        self.assertNotIn("step-by-step reasoning", prompt)
 
     def test_gemini_timeout_uses_local_fallback(self):
         fallback = {"response_vi": "fallback", "evidences": []}
@@ -334,6 +338,22 @@ class QAServiceTestCase(unittest.TestCase):
         renamed = self.service.get_conversation(conv.id)
         self.assertEqual(renamed.title, "Kiểm tra người vào vùng cấm")
         self.assertEqual(renamed.message_count, 2)
+
+    def test_gemini_follow_up_uses_only_recent_turns_in_this_conversation(self):
+        conversation = self.service.create_conversation()
+        other = self.service.create_conversation()
+        self.service.api_key = "test-key"
+        with patch.object(self.service, "_reason_with_gemini", return_value={
+            "response_vi": "A person enters.", "evidences": [],
+        }) as reason:
+            for i in range(5):
+                self.service.ask(QAAskRequest(question=f"Question {i}", conversation_id=conversation.id))
+            self.service.ask(QAAskRequest(question="Other chat", conversation_id=other.id))
+            self.service.ask(QAAskRequest(question="What did they do?", conversation_id=conversation.id))
+
+        turns = reason.call_args.kwargs["context_data"]["recent_conversation"]
+        self.assertEqual([turn["question"] for turn in turns], [f"Question {i}" for i in range(1, 5)])
+        self.assertEqual(turns[-1]["reply"], "A person enters.")
 
     def test_ai_summary_title_is_normalized_and_bounded(self):
         summary = f"  'Người lạ trong khu vực hạn chế {'x' * 100}'  "
