@@ -174,12 +174,56 @@ Uploaded-video analyzer results are temporary and do not appear in persistent
 live-surveillance history. Video Q&A has its own conversations and indexed
 evidence stored in SQLite.
 
+### Surveillance: Upload video
+
+After upload registration, Flutter plays the original file through `media_kit`
+using `/video-analysis/{job_id}/content`. The HTTP Range endpoint supports seeking
+and returns `Cache-Control: private, no-store`. Playback keeps the source speed
+and aspect ratio and never waits for AI inference. Browser playback still depends
+on the browser supporting the source codec; MP4/H.264 is a useful compatibility choice.
+
+AI runs independently: person/face analysis defaults to 8 sampled frames per video
+second, with object/action analysis at 2 FPS. Flutter polls JSON status, events,
+and timestamped analysis approximately every 700 ms, not JPEG frames for playback.
+Boxes use contained-video coordinates; unavailable, future, or over-one-second-old
+AI results are hidden. Playback completion does not stop analysis.
+
+Each job retains at most 1,200 timeline samples (one per 250 ms bucket, preferring
+heavy-analysis samples) and 500 temporary events with associated snapshots. The
+action buffer holds at most 16 resized frames. Older timeline data is evicted, so
+seeking into an evicted interval may show no overlay. Threat/action metadata
+distinguishes heuristic outputs where available; labels depend on loaded models.
+
+Source files survive successful, failed, or cancelled analysis while the job
+exists. **Cancel analysis** deletes the job and stops processing; **Clear result**
+also deletes the job. Explicit deletion, TTL cleanup, and orderly backend shutdown
+remove owned source files, deferring unlink while a content reader is active.
+The default TTL is 30 minutes after analysis finishes. Cleanup is lazy, triggered
+by manager activity; it is not a periodic deletion timer. Jobs/results are held in
+memory and are lost on process restart. Abrupt termination can leave temporary
+files behind; orderly-shutdown cleanup should not be confused with crash recovery.
+
 ## Configuration
 
 - Local backend settings: `backend/.env` (copy of `backend/.env.example`)
 - Docker host ports and Gemini credentials: root `.env` (copy of `.env.example`)
 - Docker backend defaults: `docker/backend.env`
 - Flutter backend URL: `--dart-define=BACKEND_URL=http://HOST:PORT`
+
+For local runs, add these optional settings to `backend/.env`. For Docker, set
+them in the root `.env`; Compose forwards them to the backend:
+
+```dotenv
+UPLOAD_VIDEO_ANALYSIS_FPS=8
+UPLOAD_VIDEO_HEAVY_FPS=2
+```
+
+Both values must be finite and positive. Heavy analysis is capped at the
+person/face analysis rate. These settings change inference sampling, not video
+playback speed. Existing `.env` files are not overwritten by setup scripts; add
+the new settings manually if desired, or rely on these code defaults. Live webcam
+and Video Q&A sampling settings remain separate. The upload coordinator's fixed
+500-event cap is not overridden by the legacy `VIDEO_ANALYSIS_MAX_EVENTS` setting.
 
 Do not commit either real `.env` file. Both are ignored by Git and excluded from
 the Docker build context.
@@ -194,11 +238,28 @@ After local setup:
 
 This runs the backend unit tests, Flutter static analysis, and Flutter tests.
 
+For a focused uploaded-video check from the repository root on Windows:
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest backend.tests.test_video_analysis_api backend.tests.test_video_analysis_manager backend.tests.test_uploaded_video_analyzer -v
+cd app_flutter
+flutter test test/uploaded_video_player_test.dart
+```
+
+Use the project `.venv` for real AI verification; a global Python installation may
+pass tests using test doubles while lacking Ultralytics or InsightFace.
+
 To validate the Docker Compose file without starting containers:
 
 ```powershell
 docker compose config -q
 ```
+
+This validates configuration only. After changing code or the frontend build,
+run `docker compose up --build -d` to rebuild and start the containers. In the web
+UI, verify upload, playback/seeking while AI runs, timeline overlays, and deletion.
+Browser network tools should show `206` Range responses and `private, no-store`
+for `/api/video-analysis/{job_id}/content`, and no uploaded `/frame` polling.
 
 ## Project layout
 
@@ -216,5 +277,10 @@ docs/          Project documents
 - First AI request is slow: wait for the model download and initialization.
 - Camera cannot open: close other apps using it and run the backend locally.
 - HTTP 409 when starting analysis: stop the other active analysis mode first.
+- Uploaded video will not play: verify its content URL returns 200/206, check the
+  browser codec support and backend logs, and try MP4/H.264. A failed AI job does
+  not itself prevent playback of a readable source.
+- Missing overlay after seeking: AI may not have reached that position, its
+  nearest result may be more than one second old, or timeline data was evicted.
 - Video Q&A cannot generate an answer: set `GEMINI_API_KEY` and restart the backend.
 - Port already in use: change `BACKEND_PORT` or `FRONTEND_PORT` in the root `.env`.

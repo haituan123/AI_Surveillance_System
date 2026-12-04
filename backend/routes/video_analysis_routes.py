@@ -1,7 +1,11 @@
 from pathlib import Path
 from uuid import uuid4
+import mimetypes
+import re
 
-from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi.responses import StreamingResponse
+from starlette.background import BackgroundTask
 
 from backend.app.config import (
     ALLOWED_VIDEO_EXTENSIONS,
@@ -12,6 +16,7 @@ from backend.app.schemas import (
     VideoAnalysisDeleteResponse,
     VideoAnalysisResults,
     VideoAnalysisStatus,
+    VideoAnalysisAtTimestamp,
 )
 from backend.routes.surveillance_routes import get_surveillance_manager
 from backend.services.surveillance_manager import LiveSurveillanceManager
@@ -20,6 +25,7 @@ from backend.services.video_analysis_manager import (
     VideoAnalysisManager,
     VideoAnalysisNotFoundError,
     VideoAnalysisStopTimeoutError,
+    MAX_ANALYSIS_TIMESTAMP_SECONDS,
     video_analysis_manager,
 )
 
@@ -118,6 +124,22 @@ def get_video_analysis_results(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@router.get("/{job_id}/analysis", response_model=VideoAnalysisAtTimestamp)
+def get_video_analysis_at_timestamp(
+    job_id: str,
+    timestamp_seconds: float = Query(
+        ..., ge=0, le=MAX_ANALYSIS_TIMESTAMP_SECONDS, allow_inf_nan=False,
+        description="Playback seconds (0–604800). Returns only a result at or before "
+        "this position, at most 1 second old; never returns a future result.",
+    ),
+    manager: VideoAnalysisManager = Depends(get_video_analysis_manager),
+):
+    try:
+        return manager.analysis(job_id, timestamp_seconds)
+    except VideoAnalysisNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 @router.get("/{job_id}/frame")
 def get_video_analysis_frame(
     job_id: str,
@@ -136,6 +158,74 @@ def get_video_analysis_frame(
         content=frame,
         media_type="image/jpeg",
         headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.get("/{job_id}/content")
+def get_video_analysis_content(
+    job_id: str,
+    request: Request,
+    manager: VideoAnalysisManager = Depends(get_video_analysis_manager),
+):
+    lease = manager.open_source(job_id)
+    try:
+        source, filename, size = lease.__enter__()
+    except VideoAnalysisNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    closed = False
+
+    def close():
+        nonlocal closed
+        if not closed:
+            closed = True
+            lease.__exit__(None, None, None)
+
+    headers = {"Accept-Ranges": "bytes", "Cache-Control": "private, no-store"}
+    start, end = 0, size - 1
+    range_header = request.headers.get("range")
+    if range_header is not None:
+        try:
+            match = re.fullmatch(r"bytes=([0-9]*)-([0-9]*)", range_header.strip())
+            if not match or not any(match.groups()):
+                raise ValueError()
+            first, last = match.groups()
+            if first:
+                start = int(first)
+                end = min(int(last), size - 1) if last else size - 1
+            else:
+                suffix = int(last)
+                if suffix <= 0:
+                    raise ValueError()
+                start = max(0, size - suffix)
+            if size == 0 or start >= size or start > end:
+                raise ValueError()
+        except ValueError:
+            close()
+            return Response(status_code=416, headers={
+                **headers, "Content-Range": f"bytes */{size}",
+            })
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    length = max(0, end - start + 1)
+    headers["Content-Length"] = str(length)
+
+    def stream():
+        try:
+            source.seek(start)
+            remaining = length
+            while remaining:
+                chunk = source.read(min(128 * 1024, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+        finally:
+            close()
+
+    return StreamingResponse(
+        stream(), status_code=206 if range_header is not None else 200,
+        media_type=mimetypes.guess_type(filename)[0] or "application/octet-stream",
+        headers=headers, background=BackgroundTask(close),
     )
 
 

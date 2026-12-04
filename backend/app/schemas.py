@@ -145,6 +145,59 @@ class VideoAnalysisStatus(BaseModel):
     error_message: str | None
 
 
+class VideoAnalysisObject(BaseModel):
+    label: str
+    entity_type: str
+    bounding_box: AnalysisBoundingBox
+    confidence: float
+    provenance: str = "object_model"
+
+
+class VideoAnalysisThreat(BaseModel):
+    threat_type: str
+    confidence: float
+    description: str
+    bounding_box: AnalysisBoundingBox | None
+    provenance: str = "unspecified"
+
+
+class UploadedPersonAttributes(BaseModel):
+    top_color: str
+    bottom_color: str
+    movement_direction: str
+    action_label: str
+    speed_px_per_sec: float
+    provenance: str = "heuristic"
+    accessories: list[str] = Field(default_factory=list)
+
+
+class UploadedAnalysisTrack(AnalysisTrack):
+    attributes: UploadedPersonAttributes | None = None
+
+
+class UploadedAction(BaseModel):
+    label: str
+    confidence: float
+    description: str
+    provenance: str
+
+
+class VideoAnalysisSample(LatestFrameAnalysis):
+    tracks: list[UploadedAnalysisTrack]
+    objects: list[VideoAnalysisObject]
+    threats: list[VideoAnalysisThreat]
+    action_labels: list[str]
+    actions: list[UploadedAction] = Field(default_factory=list)
+    events: list[dict] = Field(default_factory=list)
+    heavy_analysis_performed: bool = False
+
+
+class VideoAnalysisAtTimestamp(VideoAnalysisSample):
+    job_id: str
+    requested_timestamp_seconds: float
+    age_seconds: float
+
+
 class TemporaryVideoEvent(BaseModel):
     event_id: str | None = None
     frame_index: int
@@ -161,6 +214,8 @@ class TemporaryVideoEvent(BaseModel):
     description: str | None = None
     is_threat: bool = False
     snapshot_url: str | None = None
+    provenance: str | None = None
+    attributes: UploadedPersonAttributes | None = None
 
 
 class VideoAnalysisSummary(BaseModel):

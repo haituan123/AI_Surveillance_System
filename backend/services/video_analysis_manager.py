@@ -2,6 +2,11 @@ import sqlite3
 import threading
 import time
 import logging
+import os
+import json
+import math
+from collections import deque
+from contextlib import contextmanager
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -12,20 +17,24 @@ import cv2
 
 from backend.ai.analysis_engine import annotate_frame
 from backend.ai.threat_detector import (
-    ThreatAndObjectDetector,
     annotate_threat_events,
 )
 from backend.app.config import (
+    TEMP_UPLOADS_DIR,
     VIDEO_ANALYSIS_RESULT_TTL_SECONDS,
     VIDEO_ANALYSIS_STOP_TIMEOUT_SECONDS,
+    UPLOAD_VIDEO_ANALYSIS_FPS,
+    UPLOAD_VIDEO_HEAVY_FPS,
 )
 from backend.app.database import get_connection
 from backend.app.models import VideoAnalysisState
+from backend.app.schemas import VideoAnalysisSample
 from backend.services.gallery_service import (
     AnalysisRuntime,
     build_analysis_runtime,
 )
 from backend.services.temporary_event_collector import TemporaryEventCollector
+from backend.services.uploaded_video_analyzer import UploadedVideoAnalyzer
 
 
 logger = logging.getLogger(__name__)
@@ -45,6 +54,54 @@ class VideoAnalysisNotFoundError(VideoAnalysisError):
 
 class VideoAnalysisStopTimeoutError(VideoAnalysisError):
     pass
+
+
+MAX_ANALYSIS_TIMESTAMP_SECONDS = 7 * 24 * 60 * 60
+ANALYSIS_LOOKUP_TOLERANCE_SECONDS = 1.0
+
+
+class _AnalysisTimeline:
+    """Keep one sample per 250ms bucket, up to 1200 recent samples.
+
+    Prefer a heavy-analysis sample over an earlier lightweight sample in a bucket.
+
+    Serialized values are immutable. Copy references under this dedicated lock;
+    decode/search outside it so readers do not delay inference publication.
+    """
+
+    def __init__(self, capacity=1200, interval_seconds=0.25):
+        if capacity <= 0 or interval_seconds <= 0:
+            raise ValueError("Timeline bounds must be positive")
+        self._items = deque(maxlen=capacity)
+        self._interval = interval_seconds
+        self._lock = threading.Lock()
+
+    def append(self, sample: VideoAnalysisSample) -> None:
+        timestamp = sample.timestamp_seconds
+        if not math.isfinite(timestamp) or timestamp < 0:
+            return
+        encoded = sample.model_dump_json()
+        with self._lock:
+            if self._items and (
+                int(timestamp / self._interval)
+                <= int(self._items[-1][0] / self._interval)
+            ):
+                if (timestamp >= self._items[-1][0] and
+                    int(timestamp / self._interval) == int(self._items[-1][0] / self._interval)
+                    and sample.heavy_analysis_performed):
+                    self._items[-1] = (timestamp, encoded)
+                return
+            self._items.append((timestamp, encoded))
+
+    def at_or_before(self, timestamp: float) -> dict | None:
+        with self._lock:
+            items = tuple(self._items)
+        for actual, encoded in reversed(items):
+            if actual <= timestamp:
+                if timestamp - actual <= ANALYSIS_LOOKUP_TOLERANCE_SECONDS:
+                    return json.loads(encoded)
+                break
+        return None
 
 
 @dataclass
@@ -71,6 +128,10 @@ class _VideoJob:
     cancel_event: threading.Event = field(default_factory=threading.Event)
     thread: threading.Thread | None = None
     completed_monotonic: float | None = None
+    readers: int = 0
+    delete_requested: bool = False
+    source_released: bool = False
+    timeline: _AnalysisTimeline = field(default_factory=_AnalysisTimeline)
 
 
 class VideoAnalysisManager:
@@ -84,18 +145,29 @@ class VideoAnalysisManager:
         ] = build_analysis_runtime,
         result_ttl_seconds: float = VIDEO_ANALYSIS_RESULT_TTL_SECONDS,
         stop_timeout_seconds: float = VIDEO_ANALYSIS_STOP_TIMEOUT_SECONDS,
+        upload_root: Path = TEMP_UPLOADS_DIR,
+        analysis_fps: float = UPLOAD_VIDEO_ANALYSIS_FPS,
+        heavy_fps: float = UPLOAD_VIDEO_HEAVY_FPS,
     ) -> None:
         self.connection_factory = connection_factory
         self.capture_factory = capture_factory
         self.runtime_factory = runtime_factory
         self.result_ttl_seconds = result_ttl_seconds
         self.stop_timeout_seconds = stop_timeout_seconds
+        self.upload_root = upload_root.resolve()
+        if not all(math.isfinite(rate) and rate > 0 for rate in (analysis_fps, heavy_fps)):
+            raise ValueError("Upload analysis rates must be finite and positive")
+        self.analysis_fps = analysis_fps
+        self.heavy_fps = heavy_fps
         self._lock = threading.RLock()
         self._jobs: dict[str, _VideoJob] = {}
 
     def submit(self, input_path: Path, filename: str) -> dict:
         self.cleanup_expired()
         with self._lock:
+            input_path = self._safe_source_path(input_path)
+            if any(job.input_path == input_path for job in self._jobs.values()):
+                raise VideoAnalysisError("Source file already belongs to a job")
             if self.has_active_job():
                 raise VideoAnalysisBusyError(
                     "Another uploaded video is already being analyzed"
@@ -110,7 +182,7 @@ class VideoAnalysisManager:
             )
             job.thread = threading.Thread(
                 target=self._run_job,
-                args=(job_id,),
+                args=(job,),
                 name=f"video-analysis-{job_id}",
                 daemon=True,
             )
@@ -150,6 +222,50 @@ class VideoAnalysisManager:
         with self._lock:
             return self._get_job(job_id).latest_frame_jpeg
 
+    def analysis(self, job_id: str, timestamp_seconds: float) -> dict:
+        if not math.isfinite(timestamp_seconds) or not (
+            0 <= timestamp_seconds <= MAX_ANALYSIS_TIMESTAMP_SECONDS
+        ):
+            raise ValueError("Timestamp must be finite and between 0 and 604800 seconds")
+        self.cleanup_expired()
+        with self._lock:
+            timeline = self._get_job(job_id).timeline
+        sample = timeline.at_or_before(timestamp_seconds)
+        if sample is None:
+            raise VideoAnalysisNotFoundError("No suitable analysis result is available")
+        return {
+            **sample, "job_id": job_id,
+            "requested_timestamp_seconds": timestamp_seconds,
+            "age_seconds": timestamp_seconds - sample["timestamp_seconds"],
+        }
+
+    def _safe_source_path(self, path: Path) -> Path:
+        resolved = path.resolve()
+        if (resolved != path.absolute() or not resolved.is_relative_to(self.upload_root)
+                or not resolved.is_file()):
+            raise VideoAnalysisNotFoundError("Video source is unavailable")
+        return resolved
+
+    @contextmanager
+    def open_source(self, job_id: str):
+        """Lease this job's source; deletion waits for the last reader."""
+        self.cleanup_expired()
+        with self._lock:
+            job = self._get_job(job_id)
+            try:
+                source = self._safe_source_path(job.input_path).open("rb")
+            except OSError as exc:
+                raise VideoAnalysisNotFoundError("Video source is unavailable") from exc
+            job.readers += 1
+        try:
+            yield source, job.filename, os.fstat(source.fileno()).st_size
+        finally:
+            source.close()
+            with self._lock:
+                job.readers -= 1
+                if job.delete_requested and job.source_released and not job.readers:
+                    self._delete_input_file(job.input_path)
+
     def event_snapshot(self, job_id: str, event_id: str) -> bytes | None:
         self.cleanup_expired()
         with self._lock:
@@ -173,7 +289,7 @@ class VideoAnalysisManager:
         with self._lock:
             removed = self._jobs.pop(job_id, None)
         if removed is not None:
-            self._delete_input_file(removed.input_path)
+            self._retire_source(removed)
 
     def has_active_job(self) -> bool:
         with self._lock:
@@ -192,9 +308,14 @@ class VideoAnalysisManager:
         for job in jobs:
             if job.thread is not None and job.thread.is_alive():
                 job.thread.join(timeout=self.stop_timeout_seconds)
-            self._delete_input_file(job.input_path)
+            with self._lock:
+                self._jobs.pop(job.job_id, None)
+                job.delete_requested = True
+                if job.thread is None or not job.thread.is_alive():
+                    self._retire_source(job)
 
     def cleanup_expired(self) -> None:
+        # All terminal states retain their source until this TTL, delete, or shutdown.
         now = time.monotonic()
         with self._lock:
             expired = [
@@ -205,32 +326,42 @@ class VideoAnalysisManager:
             ]
             removed = [self._jobs.pop(job_id) for job_id in expired]
         for job in removed:
-            self._delete_input_file(job.input_path)
+            self._retire_source(job)
 
-    def _run_job(self, job_id: str) -> None:
+    def _retire_source(self, job: _VideoJob) -> None:
+        with self._lock:
+            job.delete_requested = True
+            if job.source_released and not job.readers:
+                self._delete_input_file(job.input_path)
+
+    def _run_job(self, job: _VideoJob) -> None:
         connection = None
         capture = None
         runtime = None
+        analyzer = None
         started = time.perf_counter()
         input_fps = 0.0
+        job_id = job.job_id
 
         with self._lock:
-            job = self._jobs[job_id]
             job.state = VideoAnalysisState.RUNNING
 
         try:
             connection = self.connection_factory()
             runtime = self.runtime_factory(connection)
             collector = TemporaryEventCollector(
-                member_names=runtime.member_names
+                member_names=runtime.member_names, max_events=500,
             )
-            threat_detector = ThreatAndObjectDetector()
-            object_detection_available = True
+            analyzer = UploadedVideoAnalyzer(runtime.engine, runtime.member_names,
+                self.analysis_fps, self.heavy_fps)
             capture = self.capture_factory(str(job.input_path))
             if not capture.isOpened():
                 raise RuntimeError("Could not open uploaded video")
 
             input_fps = float(capture.get(cv2.CAP_PROP_FPS) or 0.0)
+            if not math.isfinite(input_fps) or input_fps <= 0:
+                # Deterministic fallback for malformed/missing container FPS.
+                input_fps = 25.0
             total_frames_value = int(
                 capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0
             )
@@ -248,50 +379,25 @@ class VideoAnalysisManager:
                     if input_fps > 0
                     else time.perf_counter() - started
                 )
-                preview_encoded, preview_buffer = cv2.imencode(".jpg", frame)
-                if preview_encoded:
+                if not analyzer.due(timestamp_seconds):
+                    frame_index += 1
                     with self._lock:
-                        job.latest_frame_jpeg = preview_buffer.tobytes()
-                        job.processed_frames = frame_index + 1
-                        job.processing_fps = (
-                            (frame_index + 1)
-                            / max(time.perf_counter() - started, 1e-9)
-                        )
-                        job.progress = (
-                            min((frame_index + 1) / job.total_frames, 1.0)
-                            if job.total_frames
-                            else None
-                        )
+                        job.processed_frames = frame_index
+                        job.progress = min(frame_index / job.total_frames, 1.0) if job.total_frames else None
+                    continue
                 if job.cancel_event.is_set():
                     break
 
-                analysis = runtime.engine.analyze_frame(
-                    frame,
-                    frame_index=frame_index,
-                    timestamp_seconds=timestamp_seconds,
-                )
-                raw_detections = []
-                person_tracker = getattr(runtime.engine, "person_tracker", None)
-                if (
-                    object_detection_available
-                    and person_tracker is not None
-                    and hasattr(person_tracker, "detect_objects")
-                ):
-                    try:
-                        raw_detections = person_tracker.detect_objects(frame)
-                    except Exception as exc:
-                        object_detection_available = False
-                        logger.warning(
-                            "Security-object detection is unavailable: %s",
-                            exc,
-                        )
-                _, threat_events = threat_detector.evaluate_detections(
-                    raw_detections,
-                    person_boxes=[
-                        track.bounding_box for track in analysis.tracks
-                    ],
-                )
+                analysis, sample, threat_events = analyzer.analyze(frame, frame_index, timestamp_seconds)
                 new_events = collector.process(analysis, threat_events)
+                for event in new_events:
+                    if event.get("is_threat"):
+                        event["provenance"] = next((t.provenance for t in sample.threats
+                            if t.threat_type == event["event_type"]), "unspecified")
+                    else:
+                        track = next((t for t in sample.tracks if t.track_id == event["track_id"]), None)
+                        if track and track.attributes:
+                            event["attributes"] = track.attributes.model_dump()
                 annotated = annotate_frame(
                     frame,
                     analysis,
@@ -316,6 +422,9 @@ class VideoAnalysisManager:
                                 f"{event_id}/snapshot"
                             )
                             job.event_snapshots[event_id] = encoded_bytes
+                    retained_ids = {event.get("event_id") for event in collector.events}
+                    job.event_snapshots = {key: value for key, value in job.event_snapshots.items()
+                                           if key in retained_ids}
                     job.processed_frames = frame_index
                     job.processing_fps = frame_index / elapsed
                     job.progress = (
@@ -329,6 +438,8 @@ class VideoAnalysisManager:
                     job.unknown_events = collector.total_unknown_events
                     job.threat_events = collector.total_threat_events
                     job.events_truncated = collector.events_truncated
+                sample.events = new_events
+                job.timeline.append(sample)
 
             if frame_index == 0 and not job.cancel_event.is_set():
                 raise RuntimeError(
@@ -346,6 +457,8 @@ class VideoAnalysisManager:
                 job.state = VideoAnalysisState.FAILED
                 job.error_message = str(exc)
         finally:
+            if analyzer is not None:
+                analyzer.reset()
             if capture is not None:
                 try:
                     capture.release()
@@ -358,7 +471,6 @@ class VideoAnalysisManager:
                     pass
             if connection is not None:
                 connection.close()
-            self._delete_input_file(job.input_path)
 
             elapsed = max(time.perf_counter() - started, 1e-9)
             with self._lock:
@@ -372,6 +484,9 @@ class VideoAnalysisManager:
                     job.progress = 1.0
                 job.completed_at = datetime.now(timezone.utc).isoformat()
                 job.completed_monotonic = time.monotonic()
+                job.source_released = True
+                if job.delete_requested:
+                    self._retire_source(job)
 
     def _get_job(self, job_id: str) -> _VideoJob:
         job = self._jobs.get(job_id)
@@ -395,12 +510,11 @@ class VideoAnalysisManager:
             "error_message": job.error_message,
         }
 
-    @staticmethod
-    def _delete_input_file(path: Path) -> None:
+    def _delete_input_file(self, path: Path) -> None:
         try:
-            if path.exists() and path.is_file():
-                path.unlink()
-        except OSError:
+            safe_path = self._safe_source_path(path)
+            safe_path.unlink()
+        except (OSError, VideoAnalysisNotFoundError):
             pass
 
 

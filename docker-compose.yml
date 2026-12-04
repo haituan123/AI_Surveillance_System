@@ -18,6 +18,9 @@ services:
       GEMINI_TIMEOUT_SECONDS: "${GEMINI_TIMEOUT_SECONDS:-60}"
       VIDEO_QA_ANALYSIS_FPS: "${VIDEO_QA_ANALYSIS_FPS:-8}"
       LIVE_QA_ANALYSIS_FPS: "${LIVE_QA_ANALYSIS_FPS:-2}"
+      # Temporary Surveillance uploads only; these do not control playback speed.
+      UPLOAD_VIDEO_ANALYSIS_FPS: "${UPLOAD_VIDEO_ANALYSIS_FPS:-8}"
+      UPLOAD_VIDEO_HEAVY_FPS: "${UPLOAD_VIDEO_HEAVY_FPS:-2}"
     volumes:
       - backend_database:/app/backend/database
       - backend_data:/app/backend/data
