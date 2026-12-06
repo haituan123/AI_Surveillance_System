@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -16,13 +17,19 @@ import '../widgets/empty_panel.dart';
 import '../widgets/header_block.dart';
 import '../widgets/localized_text.dart';
 import '../widgets/status_badge.dart';
+import '../widgets/uploaded_video_player.dart';
 
 enum _SurveillanceMode { live, uploadedVideo }
 
 class SurveillanceScreen extends StatefulWidget {
-  const SurveillanceScreen({super.key, this.service});
+  const SurveillanceScreen({
+    super.key,
+    this.service,
+    this.uploadedPlaybackFactory,
+  });
 
   final SecurityService? service;
+  final UploadedPlayback Function()? uploadedPlaybackFactory;
 
   @override
   State<SurveillanceScreen> createState() => _SurveillanceScreenState();
@@ -42,8 +49,14 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
   Uint8List? _frame;
   VideoAnalysisStatusModel? _videoStatus;
   VideoAnalysisResultsModel? _videoResults;
+  UploadedVideoAnalysisModel? _videoAnalysis;
+  Duration _videoPosition = Duration.zero;
+  var _videoPlayerKey = GlobalKey<UploadedVideoPlayerState>();
+  bool _videoClosing = false;
   Timer? _liveTimer;
   Timer? _videoTimer;
+  HttpClient? _mjpegClient;
+  bool _mjpegActive = false;
   bool _livePollInFlight = false;
   bool _videoPollInFlight = false;
   int _livePollFailures = 0;
@@ -249,9 +262,71 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
     });
   }
 
+  void _stopMjpegStream() {
+    _mjpegActive = false;
+    _mjpegClient?.close(force: true);
+    _mjpegClient = null;
+  }
+
+  Future<void> _startMjpegStream() async {
+    if (_mjpegActive) return;
+    _mjpegActive = true;
+    final client = HttpClient();
+    _mjpegClient = client;
+    try {
+      final request = await client.getUrl(
+        Uri.parse('${ApiConfig.baseUrl}/surveillance/live/stream'),
+      );
+      final response = await request.close();
+      final buffer = <int>[];
+      await for (final chunk in response) {
+        if (!_mjpegActive || !mounted) break;
+        buffer.addAll(chunk);
+        while (true) {
+          int start = -1;
+          for (int i = 0; i < buffer.length - 1; i++) {
+            if (buffer[i] == 0xFF && buffer[i + 1] == 0xD8) {
+              start = i;
+              break;
+            }
+          }
+          if (start == -1) {
+            if (buffer.length > 65536) buffer.clear();
+            break;
+          }
+          int end = -1;
+          for (int i = start + 2; i < buffer.length - 1; i++) {
+            if (buffer[i] == 0xFF && buffer[i + 1] == 0xD9) {
+              end = i + 2;
+              break;
+            }
+          }
+          if (end == -1) {
+            if (start > 0) buffer.removeRange(0, start);
+            break;
+          }
+          final frameBytes = Uint8List.fromList(buffer.sublist(start, end));
+          buffer.removeRange(0, end);
+          if (mounted) {
+            setState(() => _frame = frameBytes);
+          }
+        }
+      }
+    } catch (_) {
+      // Stream closed or interrupted; polling status will handle state.
+    } finally {
+      _mjpegActive = false;
+      client.close(force: true);
+      if (_mjpegClient == client) {
+        _mjpegClient = null;
+      }
+    }
+  }
+
   void _startLivePolling() {
     _liveTimer?.cancel();
     _pollLive();
+    _startMjpegStream();
     _liveTimer = Timer.periodic(
       const Duration(milliseconds: 700),
       (_) => _pollLive(),
@@ -264,10 +339,11 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
     try {
       final status = await _service.surveillanceStatus();
       LatestAnalysisModel? latest;
-      Uint8List? frame;
       if (status.running) {
         latest = await _service.latestAnalysis();
-        frame = await _service.liveFrame();
+        if (!_mjpegActive) {
+          _startMjpegStream();
+        }
       }
       if (!mounted) return;
       setState(() {
@@ -276,8 +352,8 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
         if (latest != null) {
           _latest = latest;
         }
-        if (frame != null) _frame = frame;
         if (!status.running) {
+          _stopMjpegStream();
           _latest = null;
           _frame = null;
         }
@@ -326,6 +402,8 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
       setState(() {
         _videoStatus = status;
         _videoResults = null;
+        _videoAnalysis = null;
+        _videoPosition = Duration.zero;
         _frame = null;
       });
       _startVideoPolling();
@@ -359,18 +437,17 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
       } on ApiException catch (error) {
         if (error.statusCode != 404) rethrow;
       }
-      final frame = await _service.videoFrame(jobId);
-      if (!mounted) return;
+      final analysis = await _service.videoAnalysis(jobId, _videoPosition);
+      if (!mounted || _videoStatus?.jobId != jobId || _videoClosing) return;
       setState(() {
         _videoPollFailures = 0;
         _videoStatus = status;
         if (results != null) _videoResults = results;
-        if (frame != null) _frame = frame;
+        _videoAnalysis = analysis;
         if (status.errorMessage != null && status.errorMessage!.isNotEmpty) {
           _error = friendlyErrorMessage(status.errorMessage!);
         }
       });
-      if (!status.isActive) _videoTimer?.cancel();
     } catch (error) {
       if (mounted) {
         _videoPollFailures += 1;
@@ -387,19 +464,37 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
     final jobId = _videoStatus?.jobId;
     if (jobId == null) return;
     await _guard(() async {
-      await _service.deleteVideoJob(jobId);
       _videoTimer?.cancel();
-      if (!mounted) return;
-      setState(() {
-        _videoStatus = null;
-        _videoResults = null;
-        _frame = null;
-      });
-      showAppSnackBar(
-        context,
-        message: 'Video analysis cleared.',
-        tone: AppMessageTone.info,
-      );
+      setState(() => _videoClosing = true);
+      try {
+        await _videoPlayerKey.currentState?.close();
+        await _service.deleteVideoJob(jobId);
+        _videoTimer?.cancel();
+        if (!mounted) return;
+        setState(() {
+          _videoStatus = null;
+          _videoResults = null;
+          _videoAnalysis = null;
+          _frame = null;
+        });
+        showAppSnackBar(
+          context,
+          message: 'Video analysis cleared.',
+          tone: AppMessageTone.info,
+        );
+      } finally {
+        if (mounted) {
+          setState(() {
+            _videoClosing = false;
+            // A failed delete must not reuse the disposed native player, even
+            // when the HTTP failure arrives before the next widget frame.
+            if (_videoStatus != null) {
+              _videoPlayerKey = GlobalKey<UploadedVideoPlayerState>();
+            }
+          });
+          if (_videoStatus != null) _startVideoPolling();
+        }
+      }
     });
   }
 
@@ -445,18 +540,40 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
         if (_error != null) const SizedBox(height: AppSpacing.lg),
         LayoutBuilder(
           builder: (context, constraints) {
-            final preview = _SurveillancePreviewCard(
-              mode: _mode,
-              frame: _frame,
-              busy: _busy,
-              liveStatus: _liveStatus,
-              latest: _latest,
-              videoStatus: _videoStatus,
-              hasCameras: _cameras.isNotEmpty,
-              error: _error,
-              draftZonePoints: _draftZonePoints,
-              onAddZonePoint: _addDraftZonePoint,
-            );
+            final preview = showLive
+                ? _SurveillancePreviewCard(
+                    mode: _mode,
+                    frame: _frame,
+                    busy: _busy,
+                    liveStatus: _liveStatus,
+                    latest: _latest,
+                    videoStatus: _videoStatus,
+                    hasCameras: _cameras.isNotEmpty,
+                    error: _error,
+                    draftZonePoints: _draftZonePoints,
+                    onAddZonePoint: _addDraftZonePoint,
+                  )
+                : _videoStatus != null && !_videoClosing
+                ? UploadedVideoPlayer(
+                    key: _videoPlayerKey,
+                    url: _service.videoContentUrl(_videoStatus!.jobId),
+                    playbackFactory: widget.uploadedPlaybackFactory,
+                    state: _videoStatus!.state,
+                    analysis: _videoAnalysis,
+                    onPosition: (position) => _videoPosition = position,
+                  )
+                : Card(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Text(
+                        _videoClosing
+                            ? 'Clearing video…'
+                            : _busy
+                            ? 'Uploading video • waiting for backend registration'
+                            : 'Choose a video to begin temporary analysis.',
+                      ),
+                    ),
+                  );
             final sidePanel = showLive ? _buildLivePanel() : _buildVideoPanel();
 
             if (constraints.maxWidth < AppBreakpoints.desktop) {

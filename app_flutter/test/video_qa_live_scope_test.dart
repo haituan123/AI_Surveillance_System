@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:app_flutter/core/app_settings.dart';
@@ -10,14 +11,125 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  testWidgets('All videos stays selected after replies and evidence review', (
+    tester,
+  ) async {
+    final loadDetail = Completer<void>();
+    final questions = <Map<String, dynamic>>[];
+    const conversation = {'id': 7, 'title': 'Two videos'};
+    final qaClient = MockClient((request) async {
+      switch (request.url.path) {
+        case '/qa/conversations':
+          return http.Response(jsonEncode([conversation]), 200);
+        case '/qa/conversations/7':
+          await loadDetail.future;
+          return http.Response(
+            jsonEncode({
+              'conversation': conversation,
+              'uploaded_videos': [
+                for (final id in [1, 2])
+                  {
+                    'id': id,
+                    'conversation_id': 7,
+                    'video_id': 'clip-$id',
+                    'filename': 'Clip $id.mp4',
+                    'status': 'completed',
+                  },
+              ],
+            }),
+            200,
+          );
+        case '/qa/ask':
+          questions.add(jsonDecode(request.body) as Map<String, dynamic>);
+          return http.Response(
+            jsonEncode({
+              'id': questions.length,
+              'conversation_id': 7,
+              'user_query_vi': questions.last['question'],
+              'response_vi': 'Answer ${questions.length}',
+              'evidences': [
+                if (questions.length == 1)
+                  {
+                    'id': 1,
+                    'message_id': 1,
+                    'start_timestamp': 0,
+                    'end_timestamp': 1,
+                    'source_video_id': 'live_session_42',
+                    'explanation': 'Evidence from the conversation',
+                  },
+              ],
+            }),
+            200,
+          );
+      }
+      return http.Response('Not found', 404);
+    });
+    final settings = AppSettingsController();
+    addTearDown(settings.dispose);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1440, 1000);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    await tester.pumpWidget(
+      AppSettingsScope(
+        controller: settings,
+        child: MaterialApp(
+          home: VideoQAScreen(
+            qaService: QAService(
+              client: qaClient,
+              baseUrl: 'http://backend.test',
+            ),
+            securityService: SecurityService(
+              client: MockClient((_) async => http.Response('', 404)),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('collapse-video-rail')));
+    await tester.pump();
+    loadDetail.complete();
+    await tester.pumpAndSettle();
+
+    Future<void> ask(String question) async {
+      await tester.enterText(
+        find.byKey(const ValueKey('qa-question-input')),
+        question,
+      );
+      await tester.tap(find.byKey(const ValueKey('qa-send-question')));
+      await tester.pump(const Duration(milliseconds: 200));
+      await tester.pumpAndSettle();
+    }
+
+    await ask('What happened in both videos?');
+    expect(questions, hasLength(1));
+    expect(find.text('Answer 1'), findsOneWidget);
+    await tester.ensureVisible(find.text('Evidence from the conversation'));
+    await tester.tap(find.text('Evidence from the conversation'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
+    await ask('What happened next?');
+
+    expect(questions, hasLength(2));
+    for (final question in questions) {
+      expect(question['session_or_video_id'], isNull);
+      expect(question['session_or_video_ids'], ['clip-1', 'clip-2']);
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('Q&A can target the active livestream session', (tester) async {
     Map<String, dynamic>? askPayload;
+    final reply = Completer<void>();
     final qaClient = MockClient((request) async {
       if (request.method == 'GET' && request.url.path == '/qa/conversations') {
         return http.Response('[]', 200);
       }
       if (request.method == 'POST' && request.url.path == '/qa/ask') {
         askPayload = jsonDecode(request.body) as Map<String, dynamic>;
+        await reply.future;
         return http.Response(
           jsonEncode({
             'id': 1,
@@ -97,6 +209,13 @@ void main() {
     await tester.pump(const Duration(milliseconds: 200));
 
     expect(askPayload, isNotNull);
+    expect(find.text('Who is in the livestream?'), findsOneWidget);
+    expect(find.text('Reviewing the video evidence…'), findsOneWidget);
+    reply.complete();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('Reviewing the video evidence…'), findsNothing);
+    expect(find.text('One person is visible.'), findsOneWidget);
     expect(askPayload!['camera_id'], 7);
     expect(askPayload!['session_or_video_id'], 'live_session_42');
     expect(askPayload!['session_or_video_ids'], isNull);

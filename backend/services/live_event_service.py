@@ -1,3 +1,5 @@
+import re
+import shutil
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -11,6 +13,7 @@ from backend.ai.contracts import FrameAnalysis, TrackAnalysis
 from backend.ai.threat_detector import ThreatAndObjectDetector
 from backend.app.config import (
     ALERT_COOLDOWN_SECONDS,
+    LIVE_SNAPSHOTS_DIR,
     RESTRICTED_ZONE_ALERT_COOLDOWN_SECONDS,
     RESTRICTED_ZONE_DWELL_SECONDS,
     SNAPSHOTS_DIR,
@@ -19,6 +22,81 @@ from backend.app.config import (
 )
 from backend.app.models import AlertType, DetectionStatus
 from backend.services.zone_service import RestrictedZone
+
+
+# Mapping AlertType / ThreatType → subfolder name inside each camera directory
+_ALERT_TYPE_FOLDER: dict[str, str] = {
+    AlertType.UNKNOWN_PERSON.value: "known",
+    "known": "known",
+    AlertType.RESTRICTED_AREA.value: "restricted_area",
+    AlertType.LOITERING.value: "loitering",
+    AlertType.KNIFE_THREAT.value: "knife_threat",
+    AlertType.WEAPON_DRAWN.value: "weapon_drawn",
+    "shooting": "weapon_drawn",
+    AlertType.FIRE_SMOKE.value: "fire_smoke",
+    AlertType.THEFT.value: "robbery",
+    "robbery_motorbike": "robbery",
+    "robbery_backpack": "robbery",
+    "robbery_phone": "robbery",
+    AlertType.VIOLENCE.value: "fighting",
+    "fighting": "fighting",
+}
+
+CAMERA_ALERT_FOLDERS: tuple[str, ...] = (
+    "known",
+    "restricted_area",
+    "fighting",
+    "loitering",
+    "knife_threat",
+    "weapon_drawn",
+    "fire_smoke",
+    "robbery",
+)
+
+
+def _sanitize_camera_name(name: str) -> str:
+    """Convert camera name to a safe filesystem directory name."""
+    sanitized = re.sub(r"[^\w\-. ]", "_", name).strip()
+    return sanitized or "unnamed_camera"
+
+
+def camera_snapshot_dir(
+    camera_id: int,
+    camera_name: str = "",
+    *,
+    live_snapshots_dir: Path = LIVE_SNAPSHOTS_DIR,
+) -> Path:
+    """Return the dedicated snapshot directory for a camera stream."""
+    folder = (
+        f"camera_{camera_id}_{_sanitize_camera_name(camera_name)}"
+        if camera_name
+        else f"camera_{camera_id}"
+    )
+    return live_snapshots_dir / folder
+
+
+def ensure_camera_alert_dirs(camera_dir: Path) -> None:
+    """Pre-create all standard alert subfolders inside a camera directory."""
+    for folder in CAMERA_ALERT_FOLDERS:
+        (camera_dir / folder).mkdir(parents=True, exist_ok=True)
+
+
+def delete_camera_snapshots(
+    camera_id: int,
+    camera_name: str = "",
+    *,
+    live_snapshots_dir: Path = LIVE_SNAPSHOTS_DIR,
+) -> bool:
+    """Delete the entire snapshot directory for a camera stream."""
+    target = camera_snapshot_dir(
+        camera_id,
+        camera_name,
+        live_snapshots_dir=live_snapshots_dir,
+    )
+    if target.exists() and target.is_dir():
+        shutil.rmtree(target)
+        return True
+    return False
 
 
 @dataclass
@@ -56,7 +134,9 @@ class LiveEventRecorder:
         *,
         session_id: int,
         camera_id: int,
+        camera_name: str = "",
         snapshots_dir: Path = SNAPSHOTS_DIR,
+        live_snapshots_dir: Path = LIVE_SNAPSHOTS_DIR,
         unknown_confirmation_frames: int = UNKNOWN_CONFIRMATION_FRAMES,
         alert_cooldown_seconds: float = ALERT_COOLDOWN_SECONDS,
         restricted_zones: list[RestrictedZone] | None = None,
@@ -76,7 +156,9 @@ class LiveEventRecorder:
         self.connection = connection
         self.session_id = session_id
         self.camera_id = camera_id
+        self.camera_name = camera_name
         self.snapshots_dir = snapshots_dir
+        self.live_snapshots_dir = live_snapshots_dir
         self.unknown_confirmation_frames = unknown_confirmation_frames
         self.alert_cooldown_seconds = alert_cooldown_seconds
         self.restricted_zones = restricted_zones or []
@@ -86,6 +168,15 @@ class LiveEventRecorder:
         )
         self.track_state_ttl_seconds = max(alert_cooldown_seconds, 1.0)
         self._track_states: dict[int, _TrackEventState] = {}
+        self._threat_last_alert_at: dict[str, float] = {}
+
+        # Pre-compute and initialize the camera-specific snapshot base directory
+        self._camera_snapshot_base = camera_snapshot_dir(
+            self.camera_id,
+            self.camera_name,
+            live_snapshots_dir=self.live_snapshots_dir,
+        )
+        ensure_camera_alert_dirs(self._camera_snapshot_base)
 
     def process(
         self,
@@ -163,12 +254,17 @@ class LiveEventRecorder:
         if not pending_logs:
             return []
 
-        snapshot_path = None
+        # Group alerts by type to save snapshots into type-specific folders
+        snapshot_by_type: dict[str, str] = {}
         if pending_alerts:
-            snapshot_path = self._save_snapshot(
-                annotated_frame_jpeg,
-                analysis,
-            )
+            for _, alert_type, _ in pending_alerts:
+                type_key = alert_type.value
+                if type_key not in snapshot_by_type:
+                    snapshot_by_type[type_key] = self._save_snapshot(
+                        annotated_frame_jpeg,
+                        analysis,
+                        alert_type=alert_type,
+                    )
 
         persisted_alerts: list[PersistedAlertEvent] = []
         detected_at = datetime.now(timezone.utc).isoformat()
@@ -183,10 +279,14 @@ class LiveEventRecorder:
                     self._insert_detection_log(track, None, detected_at)
                     continue
 
-                if snapshot_path is None:
+                if not snapshot_by_type:
                     continue
 
                 for _, alert_type, message in track_alerts:
+                    type_key = alert_type.value
+                    snapshot_path = snapshot_by_type.get(type_key)
+                    if snapshot_path is None:
+                        continue
                     detection_log_id = self._insert_detection_log(
                         track,
                         snapshot_path,
@@ -231,8 +331,8 @@ class LiveEventRecorder:
             self.connection.commit()
         except Exception:
             self.connection.rollback()
-            if snapshot_path is not None:
-                self._delete_snapshot(snapshot_path)
+            for sp in snapshot_by_type.values():
+                self._delete_snapshot(sp)
             raise
 
         for track in pending_logs:
@@ -391,16 +491,27 @@ class LiveEventRecorder:
         self,
         content: bytes,
         analysis: FrameAnalysis,
+        *,
+        alert_type: AlertType | str | None = None,
     ) -> str:
         if not content:
             raise ValueError("Annotated snapshot cannot be empty")
-        self.snapshots_dir.mkdir(parents=True, exist_ok=True)
+
+        # Determine target directory based on camera directory and alert type
+        if alert_type is not None:
+            raw_type = alert_type.value if isinstance(alert_type, AlertType) else str(alert_type)
+            folder_name = _ALERT_TYPE_FOLDER.get(raw_type, raw_type)
+            target_dir = self._camera_snapshot_base / folder_name
+        else:
+            target_dir = self._camera_snapshot_base
+
+        target_dir.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         filename = (
             f"session_{self.session_id}_frame_{analysis.frame_index}_"
             f"{timestamp}_{uuid4().hex}.jpg"
         )
-        target = self.snapshots_dir / filename
+        target = target_dir / filename
         temporary = target.with_suffix(".tmp")
         try:
             temporary.write_bytes(content)
@@ -420,3 +531,84 @@ class LiveEventRecorder:
                 path.unlink()
         except OSError:
             pass
+
+    def process_threats(
+        self,
+        threat_events: list,
+        analysis: FrameAnalysis,
+        annotated_frame_jpeg: bytes,
+    ) -> list[int]:
+        """Persist live VideoMAE / YOLO threat alerts into per-camera alert folders."""
+        if not threat_events or not annotated_frame_jpeg:
+            return []
+
+        _THREAT_TO_ALERT: dict[str, AlertType] = {
+            "knife_threat": AlertType.KNIFE_THREAT,
+            "weapon_drawn": AlertType.WEAPON_DRAWN,
+            "shooting": AlertType.WEAPON_DRAWN,
+            "fire_smoke": AlertType.FIRE_SMOKE,
+            "theft": AlertType.THEFT,
+            "robbery_motorbike": AlertType.THEFT,
+            "robbery_backpack": AlertType.THEFT,
+            "robbery_phone": AlertType.THEFT,
+            "violence": AlertType.VIOLENCE,
+            "fighting": AlertType.VIOLENCE,
+        }
+
+        now_ts = analysis.timestamp_seconds
+        pending: list[tuple[str, AlertType, float, str]] = []
+        for threat in threat_events:
+            raw_type = getattr(threat.threat_type, "value", str(threat.threat_type))
+            alert_type = _THREAT_TO_ALERT.get(raw_type)
+            if alert_type is None:
+                continue
+            last_at = self._threat_last_alert_at.get(raw_type)
+            if last_at is not None and now_ts - last_at < self.alert_cooldown_seconds:
+                continue
+            self._threat_last_alert_at[raw_type] = now_ts
+            msg = str(getattr(threat, "description_en", "") or raw_type)
+            pending.append((raw_type, alert_type, float(threat.confidence), msg))
+
+        if not pending:
+            return []
+
+        detected_at = datetime.now(timezone.utc).isoformat()
+        snapshot_by_raw_type: dict[str, str] = {}
+        alert_ids: list[int] = []
+        try:
+            for raw_type, _, _, _ in pending:
+                if raw_type not in snapshot_by_raw_type:
+                    snapshot_by_raw_type[raw_type] = self._save_snapshot(
+                        annotated_frame_jpeg,
+                        analysis,
+                        alert_type=raw_type,
+                    )
+            for raw_type, alert_type, conf, msg in pending:
+                cursor = self.connection.execute(
+                    """
+                    INSERT INTO alerts (
+                        session_id, camera_id, detection_log_id, member_id,
+                        alert_type, message, confidence, snapshot_path, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        self.session_id,
+                        self.camera_id,
+                        None,
+                        None,
+                        alert_type.value,
+                        msg,
+                        conf,
+                        snapshot_by_raw_type[raw_type],
+                        detected_at,
+                    ),
+                )
+                alert_ids.append(int(cursor.lastrowid))
+            self.connection.commit()
+        except Exception:
+            self.connection.rollback()
+            for sp in snapshot_by_raw_type.values():
+                self._delete_snapshot(sp)
+            raise
+        return alert_ids

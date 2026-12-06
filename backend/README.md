@@ -109,9 +109,12 @@ Expected response:
 | PATCH | `/alerts/{id}/read` | Mark an alert read or unread |
 | GET | `/alerts/{id}/snapshot` | Return the saved alert JPEG |
 | POST | `/video-analysis` | Submit a temporary uploaded-video job |
+| GET | `/video-analysis/{job_id}/content` | Stream the original registered source with HTTP byte ranges |
+| GET | `/video-analysis/{job_id}/analysis?timestamp_seconds=12.5` | Get suitable timestamped AI metadata for playback |
 | GET | `/video-analysis/{job_id}/status` | Get progress and processing state |
 | GET | `/video-analysis/{job_id}/results` | Get temporary partial/final events |
 | GET | `/video-analysis/{job_id}/frame` | Get the latest annotated temporary frame |
+| GET | `/video-analysis/{job_id}/events/{event_id}/snapshot` | Get a retained temporary event snapshot |
 | DELETE | `/video-analysis/{job_id}` | Cancel/delete a temporary job |
 
 The member routes intentionally preserve the contract used by the Flutter
@@ -162,14 +165,72 @@ or persistent snapshots.
 
 ## Temporary uploaded-video analysis
 
-Uploaded videos are copied to `backend/data/temp_uploads/` while a background
-job processes them. Flutter can poll job status, temporary events, and the
-latest annotated frame. The uploaded file is deleted automatically when the
-job completes, fails, or is cancelled.
+Uploaded videos are copied to `backend/data/temp_uploads/` and registered to a
+background job. Flutter plays the original source through `media_kit`, independently
+of decoding/inference. Every approximately 700 ms it polls JSON status, temporary
+results, and analysis for the current player position. `/frame` remains available
+for compatibility; it is not the uploaded-video playback transport.
 
-Temporary results remain in server memory for a configurable TTL (30 minutes
-by default) or until the delete endpoint is called. They are explicitly marked
-with `"persistent": false`.
+`GET /video-analysis/{job_id}/content` accepts only a registered job ID, never a
+filesystem path. Serving and deletion enforce upload-root containment and reject
+redirected paths. Full requests return `200`; valid single byte ranges (closed,
+open-ended, or suffix) return `206` with `Accept-Ranges`, `Content-Range`,
+`Content-Length`, and the source media type. Invalid/unsatisfiable ranges return
+`416`; unavailable jobs/files return `404`. Content responses use
+`Cache-Control: private, no-store`. Multiple ranges are not supported.
+
+`GET /video-analysis/{job_id}/analysis?timestamp_seconds=12.5` returns the nearest
+retained result at or before the requested position, no more than one second old.
+It never returns a future result. The response includes `job_id`,
+`requested_timestamp_seconds`, actual `timestamp_seconds`, `age_seconds`,
+`frame_index`, source `width`/`height`, tracks/recognition, objects, threats,
+attributes, actions, and timestamped events. A valid request with no suitable
+result returns `404`. Missing, negative, non-finite, or greater-than-604800-second
+timestamps return `422`.
+
+Upload-only coordination reuses the shared identity engine, attribute extractor,
+threat rules, action verifier, and temporary event collector. The default sampling
+rates are configured independently from playback:
+
+```dotenv
+UPLOAD_VIDEO_ANALYSIS_FPS=8
+UPLOAD_VIDEO_HEAVY_FPS=2
+```
+
+Both rates must be finite and positive; heavy FPS is capped at identity-analysis
+FPS. Decoding proceeds sequentially without a frame queue or playback pacing.
+Frames are sampled deterministically using source frame index and declared FPS
+(25 FPS fallback for invalid metadata); variable-frame-rate sources can drift.
+The person-only tracker does not expose reusable all-class results, so a separate
+lower-rate YOLO object pass remains necessary without changing the live tracker.
+
+The action buffer retains at most 16 frames resized to 320x180. Each job's
+thread-safe timeline retains at most 1,200 samples, coalesced into 250 ms buckets
+with preference for heavy-analysis samples. Reads copy immutable references under
+a dedicated short-held lock and search/decode outside it. Temporary events are
+capped at 500 and obsolete event snapshots are pruned. This fixed upload cap is
+not controlled by the legacy `VIDEO_ANALYSIS_MAX_EVENTS` collector setting.
+
+Object classes depend on the configured weights. Default COCO YOLO supports
+common bags, phones, bicycles, motorcycles, and knives, but not dedicated
+gun/fire/smoke classes. Visual flame and object-interaction rules are heuristic.
+ActionVerifier normally uses motion heuristics; VideoMAE requires suitable local
+weights or explicit `LOAD_REMOTE_HF_MODELS=1` opt-in for remote loading. Metadata
+includes provenance where available; rule-derived labels are not proof of an
+incident.
+
+Source files remain available after completed, failed, and cancelled analysis
+while the job exists. Explicit `DELETE`, TTL cleanup, and orderly manager shutdown
+remove job-owned source files. Active readers hold leases, deferring unlink until
+the final reader closes and the analysis worker has released the source.
+Cancellation is cooperative; a slow native inference call can cause DELETE to
+return `503` on stop timeout, leaving the job available for a later retry.
+
+Temporary results are explicitly marked `"persistent": false`. Source/result TTL
+defaults to 30 minutes after the worker finishes. Expiry cleanup is lazy on manager
+activity, not periodic. Jobs and results are in memory; abrupt process termination
+can leave source files without registered jobs. This phase has no crash-recovery
+sweeper. Only orderly shutdown performs manager cleanup.
 
 Live surveillance and uploaded-video analysis are mutually exclusive so the
 demo does not run two heavy model pipelines concurrently. Uploaded-video
@@ -212,6 +273,16 @@ Backend API and member-service tests do not load or download InsightFace:
 
 ```powershell
 python -m unittest discover -s backend/tests -v
+```
+
+Activate the project `.venv` first (or use `.\.venv\Scripts\python.exe` on Windows
+from the repository root). Real inference requires the dependencies installed in
+that environment, even when tests using fake models pass under a global Python.
+
+Focused uploaded-video tests:
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest backend.tests.test_video_analysis_api backend.tests.test_video_analysis_manager backend.tests.test_uploaded_video_analyzer -v
 ```
 
 Additional checks:

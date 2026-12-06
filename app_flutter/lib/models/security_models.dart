@@ -1,3 +1,26 @@
+class UploadedVideoAnalysisModel {
+  UploadedVideoAnalysisModel.fromJson(Map<String, dynamic> json)
+    : timestampSeconds = (json['timestamp_seconds'] as num).toDouble(),
+      frame = LatestAnalysisModel.fromJson(json),
+      objects = (json['objects'] as List<dynamic>? ?? [])
+          .cast<Map<String, dynamic>>(),
+      threats = (json['threats'] as List<dynamic>? ?? [])
+          .cast<Map<String, dynamic>>(),
+      actionLabels = (json['action_labels'] as List<dynamic>? ?? [])
+          .cast<String>();
+
+  final double timestampSeconds;
+  final LatestAnalysisModel frame;
+  final List<Map<String, dynamic>> objects;
+  final List<Map<String, dynamic>> threats;
+  final List<String> actionLabels;
+
+  bool isSuitable(Duration position) {
+    final age = position.inMilliseconds / 1000 - timestampSeconds;
+    return age >= 0 && age <= 1;
+  }
+}
+
 class CameraModel {
   const CameraModel({
     required this.id,

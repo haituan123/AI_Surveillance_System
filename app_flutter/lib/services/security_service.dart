@@ -213,6 +213,25 @@ class SecurityService {
     return response.bodyBytes;
   }
 
+  String videoContentUrl(String jobId) =>
+      _uri('/video-analysis/${Uri.encodeComponent(jobId)}/content').toString();
+
+  Future<UploadedVideoAnalysisModel?> videoAnalysis(
+    String jobId,
+    Duration position,
+  ) async {
+    final response = await _get(
+      _uri('/video-analysis/${Uri.encodeComponent(jobId)}/analysis', {
+        'timestamp_seconds': (position.inMilliseconds / 1000).toStringAsFixed(
+          3,
+        ),
+      }),
+    );
+    if (response.statusCode == 404) return null;
+    _ensureSuccess(response);
+    return UploadedVideoAnalysisModel.fromJson(_jsonMap(response));
+  }
+
   Future<void> deleteVideoJob(String jobId) async {
     final response = await _delete(_uri('/video-analysis/$jobId'));
     _ensureSuccess(response);

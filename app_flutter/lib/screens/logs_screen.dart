@@ -23,6 +23,17 @@ class LogsScreen extends StatefulWidget {
   State<LogsScreen> createState() => _LogsScreenState();
 }
 
+enum _RecordSource {
+  all,
+  live,
+  uploaded;
+
+  bool allowsFilter(SecurityRecordFilter filter) =>
+      this != uploaded ||
+      (filter != SecurityRecordFilter.knownPerson &&
+          filter != SecurityRecordFilter.unknownPerson);
+}
+
 enum SecurityRecordFilter {
   knownPerson,
   unknownPerson,
@@ -171,6 +182,8 @@ class _LogsScreenState extends State<LogsScreen> {
   Set<int> _selectedLogIds = const {};
   Set<int> _selectedAlertIds = const {};
   Set<SecurityRecordFilter> _activeFilters = const {};
+  _RecordSource _source = _RecordSource.all;
+  String? _uploadedSourceId;
   bool _loading = true;
   bool _deletingLogs = false;
   bool _deletingAlerts = false;
@@ -182,6 +195,7 @@ class _LogsScreenState extends State<LogsScreen> {
   bool get _busy => _loading || _deletingLogs || _deletingAlerts;
 
   List<DetectionLogModel> get _visibleLogs {
+    if (_source == _RecordSource.uploaded) return const [];
     if (_activeFilters.isEmpty) return _logs;
     return _logs.where((log) {
       final linkedAlerts = _alerts.where(
@@ -194,6 +208,7 @@ class _LogsScreenState extends State<LogsScreen> {
   }
 
   List<AlertModel> get _visibleAlerts {
+    if (_source == _RecordSource.uploaded) return const [];
     if (_activeFilters.isEmpty) return _alerts;
     return _alerts.where((alert) {
       DetectionLogModel? linkedLog;
@@ -209,13 +224,34 @@ class _LogsScreenState extends State<LogsScreen> {
     }).toList();
   }
 
-  List<SecurityEventModel> get _visibleEvents {
-    if (_activeFilters.isEmpty) return _events;
-    return _events
+  List<SecurityEventModel> get _eventsInScope => _events.where((event) {
+    final uploaded = event.sourceType == 'qa_video';
+    return switch (_source) {
+      _RecordSource.all => true,
+      _RecordSource.live => !uploaded,
+      _RecordSource.uploaded =>
+        uploaded &&
+            (_uploadedSourceId == null || event.sourceId == _uploadedSourceId),
+    };
+  }).toList();
+
+  List<SecurityEventModel> _filterEvents(List<SecurityEventModel> events) {
+    if (_activeFilters.isEmpty) return events;
+    return events
         .where(
           (event) => _activeFilters.any((filter) => filter.matchesEvent(event)),
         )
         .toList();
+  }
+
+  void _selectSource(_RecordSource source) {
+    if (_source == source) return;
+    setState(() {
+      _source = source;
+      _activeFilters = _activeFilters.where(source.allowsFilter).toSet();
+      _selectedLogIds = const {};
+      _selectedAlertIds = const {};
+    });
   }
 
   void _toggleFilter(SecurityRecordFilter filter) {
@@ -264,6 +300,13 @@ class _LogsScreenState extends State<LogsScreen> {
         _logs = values[0] as List<DetectionLogModel>;
         _alerts = values[1] as List<AlertModel>;
         _events = values[2] as List<SecurityEventModel>;
+        if (!_events.any(
+          (event) =>
+              event.sourceType == 'qa_video' &&
+              event.sourceId == _uploadedSourceId,
+        )) {
+          _uploadedSourceId = null;
+        }
         _refreshFailures = 0;
         _error = null;
         _selectedLogIds = _selectedLogIds
@@ -508,22 +551,60 @@ class _LogsScreenState extends State<LogsScreen> {
   }
 
   @override
-  Widget build(BuildContext context) {
-    final listHeight = (MediaQuery.sizeOf(context).height - 400)
-        .clamp(360.0, 700.0)
-        .toDouble();
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, constraints) => _buildPage(
+      context,
+      fillBoard:
+          constraints.maxWidth >= AppBreakpoints.desktop &&
+          constraints.hasBoundedHeight &&
+          constraints.maxHeight >= 800 &&
+          MediaQuery.textScalerOf(context).scale(16) <= 24,
+    ),
+  );
+
+  Widget _buildPage(BuildContext context, {required bool fillBoard}) {
+    final viewport = MediaQuery.sizeOf(context);
+    final listHeight = (viewport.height - 400).clamp(360.0, 700.0).toDouble();
     final unknownLabels = _UnknownPersonLabels(logs: _logs, alerts: _alerts);
     final visibleLogs = _visibleLogs;
     final visibleAlerts = _visibleAlerts;
-    final visibleEvents = _visibleEvents;
+    final scopedEvents = _eventsInScope;
+    final visibleEvents = _filterEvents(scopedEvents);
+    final uploadedEvents = _events.where(
+      (event) => event.sourceType == 'qa_video',
+    );
+    final uploadedSources = {
+      for (final event in uploadedEvents) event.sourceId: event.sourceName,
+    };
+    final liveCount =
+        _logs.length + _alerts.length + _events.length - uploadedEvents.length;
     final records = _UnifiedSecurityRecord.merge(
       logs: visibleLogs,
       alerts: visibleAlerts,
       events: visibleEvents,
     );
 
+    final feed = _UnifiedRecordsFeed(
+      source: _source,
+      records: records,
+      filtered: _activeFilters.isNotEmpty,
+      unknownLabels: unknownLabels,
+      loading: _loading,
+      deletingLogs: _deletingLogs,
+      deletingAlerts: _deletingAlerts,
+      selectedLogIds: _selectedLogIds,
+      selectedAlertIds: _selectedAlertIds,
+      onToggleLogSelection: _toggleLogSelection,
+      onToggleAlertSelection: _toggleAlertSelection,
+      onToggleAlertRead: _toggleRead,
+      onDeleteAllLogs: _deleteAllLogs,
+      onDeleteAllAlerts: _deleteAllAlerts,
+      totalLogCount: _logs.length,
+      totalAlertCount: _alerts.length,
+    );
     return AppPage(
       maxWidth: AppLayout.dataMaxWidth,
+      fillLastChild: fillBoard,
       children: [
         HeaderBlock(
           title: 'Persistent Logs & Alerts',
@@ -536,26 +617,85 @@ class _LogsScreenState extends State<LogsScreen> {
           _ErrorPanel(message: _error!, onRetry: _busy ? null : _refresh),
         if (_error != null) const SizedBox(height: AppSpacing.md),
         Card(
+          key: const ValueKey('logs-board'),
           child: Padding(
             padding: const EdgeInsets.all(AppSpacing.md),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                _RecordSummary(
-                  logCount: visibleLogs.length,
-                  alertCount: visibleAlerts.length,
-                  eventCount: visibleEvents.length,
+                Wrap(
+                  spacing: AppSpacing.sm,
+                  runSpacing: AppSpacing.xs,
+                  children: [
+                    for (final (source, label, icon, count) in [
+                      (
+                        _RecordSource.all,
+                        'All activity',
+                        Icons.view_list_outlined,
+                        liveCount + uploadedEvents.length,
+                      ),
+                      (
+                        _RecordSource.live,
+                        'Live surveillance',
+                        Icons.videocam_outlined,
+                        liveCount,
+                      ),
+                      (
+                        _RecordSource.uploaded,
+                        'Video Q&A uploads',
+                        Icons.video_library_outlined,
+                        uploadedEvents.length,
+                      ),
+                    ])
+                      ChoiceChip(
+                        key: ValueKey('logs-source-${source.name}'),
+                        avatar: Icon(icon, size: 17),
+                        label: Text('${context.tr(label)} ($count)'),
+                        selected: _source == source,
+                        onSelected: (_) => _selectSource(source),
+                      ),
+                  ],
                 ),
+                if (_source == _RecordSource.uploaded &&
+                    uploadedSources.length > 1) ...[
+                  const SizedBox(height: AppSpacing.sm),
+                  InputDecorator(
+                    decoration: InputDecoration(
+                      labelText: context.tr('Source video'),
+                    ),
+                    child: DropdownButtonHideUnderline(
+                      child: DropdownButton<String>(
+                        key: const ValueKey('logs-video-filter'),
+                        isExpanded: true,
+                        value: _uploadedSourceId ?? '',
+                        items: [
+                          DropdownMenuItem<String>(
+                            value: '',
+                            child: Text('All source videos'),
+                          ),
+                          for (final entry in uploadedSources.entries)
+                            DropdownMenuItem(
+                              value: entry.key,
+                              child: Text(
+                                entry.value,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                        ],
+                        onChanged: (sourceId) => setState(() {
+                          _uploadedSourceId = sourceId == '' ? null : sourceId;
+                        }),
+                      ),
+                    ),
+                  ),
+                ],
                 if (_loading) const LinearProgressIndicator(),
                 const SizedBox(height: AppSpacing.sm),
                 _SecurityFilterBar(
+                  available: SecurityRecordFilter.values.where(
+                    _source.allowsFilter,
+                  ),
                   selected: _activeFilters,
-                  visibleLogCount: visibleLogs.length,
-                  totalLogCount: _logs.length,
-                  visibleAlertCount: visibleAlerts.length,
-                  totalAlertCount: _alerts.length,
-                  visibleEventCount: visibleEvents.length,
-                  totalEventCount: _events.length,
                   onToggle: _toggleFilter,
                   onClear: () => setState(() => _activeFilters = const {}),
                 ),
@@ -578,26 +718,10 @@ class _LogsScreenState extends State<LogsScreen> {
                   ),
                 ],
                 const SizedBox(height: AppSpacing.md),
-                SizedBox(
-                  height: listHeight,
-                  child: _UnifiedRecordsFeed(
-                    records: records,
-                    filtered: _activeFilters.isNotEmpty,
-                    unknownLabels: unknownLabels,
-                    loading: _loading,
-                    deletingLogs: _deletingLogs,
-                    deletingAlerts: _deletingAlerts,
-                    selectedLogIds: _selectedLogIds,
-                    selectedAlertIds: _selectedAlertIds,
-                    onToggleLogSelection: _toggleLogSelection,
-                    onToggleAlertSelection: _toggleAlertSelection,
-                    onToggleAlertRead: _toggleRead,
-                    onDeleteAllLogs: _deleteAllLogs,
-                    onDeleteAllAlerts: _deleteAllAlerts,
-                    totalLogCount: _logs.length,
-                    totalAlertCount: _alerts.length,
-                  ),
-                ),
+                if (fillBoard)
+                  Expanded(child: feed)
+                else
+                  SizedBox(height: listHeight, child: feed),
               ],
             ),
           ),
@@ -607,129 +731,16 @@ class _LogsScreenState extends State<LogsScreen> {
   }
 }
 
-class _RecordSummary extends StatelessWidget {
-  const _RecordSummary({
-    required this.logCount,
-    required this.alertCount,
-    required this.eventCount,
-  });
-
-  final int logCount;
-  final int alertCount;
-  final int eventCount;
-
-  @override
-  Widget build(BuildContext context) {
-    final chips = [
-      _RecordCountChip(
-        icon: Icons.fact_check_outlined,
-        label: 'Detection logs',
-        count: logCount,
-        color: AppColors.teal,
-      ),
-      _RecordCountChip(
-        icon: Icons.notifications_outlined,
-        label: 'Alerts',
-        count: alertCount,
-        color: AppColors.danger,
-      ),
-      _RecordCountChip(
-        icon: Icons.video_library_outlined,
-        label: 'Security & video events',
-        count: eventCount,
-        color: AppColors.warning,
-      ),
-    ];
-    return Padding(
-      padding: const EdgeInsets.only(bottom: AppSpacing.sm),
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          if (constraints.maxWidth < AppBreakpoints.compact) {
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                for (final chip in chips) ...[
-                  chip,
-                  if (chip != chips.last) const SizedBox(height: AppSpacing.sm),
-                ],
-              ],
-            );
-          }
-          return Wrap(
-            spacing: AppSpacing.sm,
-            runSpacing: AppSpacing.sm,
-            children: chips,
-          );
-        },
-      ),
-    );
-  }
-}
-
-class _RecordCountChip extends StatelessWidget {
-  const _RecordCountChip({
-    required this.icon,
-    required this.label,
-    required this.count,
-    required this.color,
-  });
-
-  final IconData icon;
-  final String label;
-  final int count;
-  final Color color;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      constraints: const BoxConstraints(maxWidth: 300),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-      decoration: BoxDecoration(
-        color: color.withAlpha(18),
-        borderRadius: BorderRadius.circular(AppRadii.sm),
-        border: Border.all(color: color.withAlpha(90)),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: 18, color: color),
-          const SizedBox(width: AppSpacing.sm),
-          Flexible(
-            child: Text(
-              '$label ($count)',
-              overflow: TextOverflow.ellipsis,
-              style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                color: AppColors.text,
-                fontWeight: FontWeight.w800,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
 class _SecurityFilterBar extends StatelessWidget {
   const _SecurityFilterBar({
+    required this.available,
     required this.selected,
-    required this.visibleLogCount,
-    required this.totalLogCount,
-    required this.visibleAlertCount,
-    required this.totalAlertCount,
-    required this.visibleEventCount,
-    required this.totalEventCount,
     required this.onToggle,
     required this.onClear,
   });
 
+  final Iterable<SecurityRecordFilter> available;
   final Set<SecurityRecordFilter> selected;
-  final int visibleLogCount;
-  final int totalLogCount;
-  final int visibleAlertCount;
-  final int totalAlertCount;
-  final int visibleEventCount;
-  final int totalEventCount;
   final ValueChanged<SecurityRecordFilter> onToggle;
   final VoidCallback onClear;
 
@@ -776,63 +787,31 @@ class _SecurityFilterBar extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            LayoutBuilder(
-              builder: (context, constraints) {
-                final title = Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
-                      Icons.filter_alt_outlined,
-                      size: 18,
-                      color: AppColors.teal,
+            Row(
+              children: [
+                Icon(
+                  Icons.filter_alt_outlined,
+                  size: 18,
+                  color: AppColors.teal,
+                ),
+                const SizedBox(width: AppSpacing.sm),
+                Expanded(
+                  child: Text(
+                    'Security filters',
+                    style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                      color: AppColors.text,
+                      fontWeight: FontWeight.w800,
                     ),
-                    const SizedBox(width: AppSpacing.sm),
-                    Text(
-                      'Security filters',
-                      style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                        color: AppColors.text,
-                        fontWeight: FontWeight.w800,
-                      ),
-                    ),
-                  ],
-                );
-                final summary = Text(
-                  '$visibleLogCount/$totalLogCount logs • '
-                  '$visibleAlertCount/$totalAlertCount alerts • '
-                  '$visibleEventCount/$totalEventCount events',
-                  style: TextStyle(
-                    color: AppColors.textMuted,
-                    fontSize: 11,
-                    fontWeight: FontWeight.w600,
                   ),
-                );
-                final clearButton = selected.isEmpty
-                    ? null
-                    : IconButton(
-                        onPressed: onClear,
-                        visualDensity: VisualDensity.compact,
-                        tooltip: context.tr('Clear filters'),
-                        icon: const Icon(
-                          Icons.filter_alt_off_outlined,
-                          size: 19,
-                        ),
-                      );
-
-                if (constraints.maxWidth < AppBreakpoints.compact) {
-                  return Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(children: [title, const Spacer(), ?clearButton]),
-                      const SizedBox(height: AppSpacing.xs),
-                      summary,
-                    ],
-                  );
-                }
-
-                return Row(
-                  children: [title, const Spacer(), summary, ?clearButton],
-                );
-              },
+                ),
+                if (selected.isNotEmpty)
+                  IconButton(
+                    onPressed: onClear,
+                    visualDensity: VisualDensity.compact,
+                    tooltip: context.tr('Clear filters'),
+                    icon: const Icon(Icons.filter_alt_off_outlined, size: 19),
+                  ),
+              ],
             ),
             const SizedBox(height: AppSpacing.xs),
             SingleChildScrollView(
@@ -849,7 +828,7 @@ class _SecurityFilterBar extends StatelessWidget {
                       onSelected: (_) => onClear(),
                     ),
                   ),
-                  ...SecurityRecordFilter.values.map(
+                  ...available.map(
                     (filter) => Padding(
                       padding: const EdgeInsets.only(right: AppSpacing.sm),
                       child: buildFilterChip(
@@ -1070,6 +1049,7 @@ class _UnifiedSecurityRecord {
 
 class _UnifiedRecordsFeed extends StatelessWidget {
   const _UnifiedRecordsFeed({
+    required this.source,
     required this.records,
     required this.filtered,
     required this.unknownLabels,
@@ -1087,6 +1067,7 @@ class _UnifiedRecordsFeed extends StatelessWidget {
     required this.totalAlertCount,
   });
 
+  final _RecordSource source;
   final List<_UnifiedSecurityRecord> records;
   final bool filtered;
   final _UnknownPersonLabels unknownLabels;
@@ -1114,29 +1095,36 @@ class _UnifiedRecordsFeed extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _TabActionRow(
-          title: 'All security activity (${records.length})',
-          action: Wrap(
-            spacing: AppSpacing.sm,
-            runSpacing: AppSpacing.sm,
-            children: [
-              _DestructiveActionButton(
-                onPressed: totalLogCount == 0 || deletingLogs
-                    ? null
-                    : onDeleteAllLogs,
-                icon: Icons.delete_sweep_outlined,
-                label: 'Delete all logs',
-                deleting: deletingLogs,
-              ),
-              _DestructiveActionButton(
-                onPressed: totalAlertCount == 0 || deletingAlerts
-                    ? null
-                    : onDeleteAllAlerts,
-                icon: Icons.notifications_off_outlined,
-                label: 'Delete all alerts',
-                deleting: deletingAlerts,
-              ),
-            ],
-          ),
+          title:
+              '${context.tr(switch (source) {
+                _RecordSource.all => 'All security activity',
+                _RecordSource.live => 'Live surveillance',
+                _RecordSource.uploaded => 'Video Q&A upload events',
+              })} (${records.length})',
+          action: source != _RecordSource.live
+              ? const SizedBox.shrink()
+              : Wrap(
+                  spacing: AppSpacing.sm,
+                  runSpacing: AppSpacing.sm,
+                  children: [
+                    _DestructiveActionButton(
+                      onPressed: totalLogCount == 0 || deletingLogs
+                          ? null
+                          : onDeleteAllLogs,
+                      icon: Icons.delete_sweep_outlined,
+                      label: 'Delete all logs',
+                      deleting: deletingLogs,
+                    ),
+                    _DestructiveActionButton(
+                      onPressed: totalAlertCount == 0 || deletingAlerts
+                          ? null
+                          : onDeleteAllAlerts,
+                      icon: Icons.notifications_off_outlined,
+                      label: 'Delete all alerts',
+                      deleting: deletingAlerts,
+                    ),
+                  ],
+                ),
         ),
         const SizedBox(height: AppSpacing.sm),
         Expanded(
@@ -1148,7 +1136,14 @@ class _UnifiedRecordsFeed extends StatelessWidget {
                       : 'No security activity yet',
                   message: filtered
                       ? 'Try selecting a different security filter.'
-                      : 'Live detections, alerts, and uploaded-video events will appear here.',
+                      : switch (source) {
+                          _RecordSource.live =>
+                            'Start live surveillance to create history.',
+                          _RecordSource.uploaded =>
+                            'Analyze a Q&A video to create security events.',
+                          _RecordSource.all =>
+                            'Live detections, alerts, and uploaded-video events will appear here.',
+                        },
                 )
               : ListView.builder(
                   itemCount: records.length,
@@ -1178,7 +1173,9 @@ class _UnifiedRecordsFeed extends StatelessWidget {
     title: unknownLabels.labelForLog(log),
     selected: selectedLogIds.contains(log.id),
     deleting: deletingLogs,
-    onSelected: (selected) => onToggleLogSelection(log, selected),
+    onSelected: source == _RecordSource.live
+        ? (selected) => onToggleLogSelection(log, selected)
+        : null,
   );
 
   Widget _buildAlert(AlertModel alert) => _AlertRow(
@@ -1186,7 +1183,9 @@ class _UnifiedRecordsFeed extends StatelessWidget {
     title: unknownLabels.labelForAlert(alert),
     selected: selectedAlertIds.contains(alert.id),
     deleting: deletingAlerts,
-    onSelected: (selected) => onToggleAlertSelection(alert, selected),
+    onSelected: source == _RecordSource.live
+        ? (selected) => onToggleAlertSelection(alert, selected)
+        : null,
     onToggleRead: () => onToggleAlertRead(alert),
   );
 }
@@ -1285,7 +1284,7 @@ class _SecurityEventRow extends StatelessWidget {
       severe: _danger,
       recordType: event.sourceType == 'qa_video'
           ? 'UPLOADED VIDEO EVENT'
-          : 'SECURITY EVENT',
+          : 'LIVE SECURITY EVENT',
       recordTypeColor: AppColors.warning,
       icon: Icon(_icon, color: _danger ? AppColors.danger : AppColors.warning),
       title: '$_title • Confidence $confidence',
@@ -1361,7 +1360,7 @@ class _DetectionLogRow extends StatelessWidget {
   final String title;
   final bool selected;
   final bool deleting;
-  final ValueChanged<bool> onSelected;
+  final ValueChanged<bool>? onSelected;
 
   bool get isKnown => log.status == 'known';
 
@@ -1379,7 +1378,9 @@ class _DetectionLogRow extends StatelessWidget {
       title: title,
       subtitle: log.cameraName,
       timestamp: formatBackendTimestamp(log.detectedAt),
-      onTap: deleting ? null : () => onSelected(!selected),
+      onTap: deleting || onSelected == null
+          ? null
+          : () => onSelected!(!selected),
     );
   }
 }
@@ -1398,7 +1399,7 @@ class _AlertRow extends StatelessWidget {
   final String title;
   final bool selected;
   final bool deleting;
-  final ValueChanged<bool> onSelected;
+  final ValueChanged<bool>? onSelected;
   final VoidCallback onToggleRead;
 
   IconData get _categoryIcon {
@@ -1479,7 +1480,9 @@ class _AlertRow extends StatelessWidget {
         onPressed: onToggleRead,
         child: Text(alert.isRead ? 'Mark unread' : 'Mark read'),
       ),
-      onTap: deleting ? null : () => onSelected(!selected),
+      onTap: deleting || onSelected == null
+          ? null
+          : () => onSelected!(!selected),
     );
   }
 }

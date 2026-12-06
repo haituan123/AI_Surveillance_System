@@ -8,11 +8,13 @@ class AppPage extends StatelessWidget {
     required this.children,
     this.maxWidth = AppLayout.pageMaxWidth,
     this.alignment,
+    this.fillLastChild = false,
   });
 
   final List<Widget> children;
   final double maxWidth;
   final AlignmentGeometry? alignment;
+  final bool fillLastChild;
 
   @override
   Widget build(BuildContext context) {
@@ -22,30 +24,34 @@ class AppPage extends StatelessWidget {
             ? AppSpacing.xxl
             : AppSpacing.lg;
 
-        return SingleChildScrollView(
-          padding: EdgeInsets.fromLTRB(
-            horizontalPadding,
-            constraints.maxWidth >= AppBreakpoints.desktop
-                ? AppSpacing.xxl
-                : AppSpacing.lg,
-            horizontalPadding,
-            AppSpacing.xxl,
-          ),
-          child: Align(
-            alignment:
-                alignment ??
-                (constraints.maxWidth >= AppBreakpoints.desktop
-                    ? Alignment.topLeft
-                    : Alignment.topCenter),
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxWidth: maxWidth),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: children,
-              ),
+        final padding = EdgeInsets.fromLTRB(
+          horizontalPadding,
+          horizontalPadding,
+          horizontalPadding,
+          AppSpacing.xxl,
+        );
+        final content = Align(
+          alignment:
+              alignment ??
+              (constraints.maxWidth >= AppBreakpoints.desktop
+                  ? Alignment.topLeft
+                  : Alignment.topCenter),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: maxWidth),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: fillLastChild && children.isNotEmpty
+                  ? [
+                      ...children.take(children.length - 1),
+                      Expanded(child: children.last),
+                    ]
+                  : children,
             ),
           ),
         );
+        return fillLastChild
+            ? Padding(padding: padding, child: content)
+            : SingleChildScrollView(padding: padding, child: content);
       },
     );
   }
