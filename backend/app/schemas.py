@@ -143,6 +143,8 @@ class VideoAnalysisStatus(BaseModel):
     created_at: str
     completed_at: str | None
     error_message: str | None
+    action_model_status: str = "not_evaluated"
+    gemini_review_status: str = "not_requested"
 
 
 class VideoAnalysisObject(BaseModel):
@@ -216,6 +218,8 @@ class TemporaryVideoEvent(BaseModel):
     snapshot_url: str | None = None
     provenance: str | None = None
     attributes: UploadedPersonAttributes | None = None
+    end_timestamp_seconds: float | None = None
+    verification_status: str | None = None
 
 
 class VideoAnalysisSummary(BaseModel):
@@ -236,6 +240,8 @@ class VideoAnalysisResults(BaseModel):
     summary: VideoAnalysisSummary
     events: list[TemporaryVideoEvent]
     error_message: str | None
+    action_model_status: str = "not_evaluated"
+    gemini_review_status: str = "not_requested"
 
 
 class VideoAnalysisDeleteResponse(BaseModel):
@@ -374,6 +380,10 @@ class QAAskRequest(BaseModel):
     camera_id: int | None = None
     session_or_video_id: str | None = None
     session_or_video_ids: list[str] | None = Field(default=None, max_length=20)
+    camera_history: bool = False
+    surveillance_upload_history: bool = False
+    all_conversation_uploads: bool = False
+    timezone_offset_minutes: int = Field(default=0, ge=-840, le=840)
     response_language: str = Field(default="vi", pattern="^(vi|en)$")
 
 
@@ -390,6 +400,9 @@ class QAEvidence(BaseModel):
     detected_label: str | None = None
     confidence: float | None = None
     source_video_id: str | None = None
+    occurred_at: str | None = None
+    camera_name: str | None = None
+    camera_location: str | None = None
 
 
 class QAMessage(BaseModel):

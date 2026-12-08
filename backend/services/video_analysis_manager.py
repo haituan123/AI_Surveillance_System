@@ -33,6 +33,7 @@ from backend.services.gallery_service import (
     AnalysisRuntime,
     build_analysis_runtime,
 )
+from backend.services.gemini_video_incidents import GeminiVideoReviewer
 from backend.services.temporary_event_collector import TemporaryEventCollector
 from backend.services.uploaded_video_analyzer import UploadedVideoAnalyzer
 
@@ -117,6 +118,8 @@ class _VideoJob:
     processing_fps: float = 0.0
     completed_at: str | None = None
     error_message: str | None = None
+    action_model_status: str = "not_evaluated"
+    gemini_review_status: str = "not_requested"
     duration_seconds: float = 0.0
     known_events: int = 0
     unknown_events: int = 0
@@ -148,6 +151,7 @@ class VideoAnalysisManager:
         upload_root: Path = TEMP_UPLOADS_DIR,
         analysis_fps: float = UPLOAD_VIDEO_ANALYSIS_FPS,
         heavy_fps: float = UPLOAD_VIDEO_HEAVY_FPS,
+        gemini_reviewer: GeminiVideoReviewer | None = None,
     ) -> None:
         self.connection_factory = connection_factory
         self.capture_factory = capture_factory
@@ -159,10 +163,11 @@ class VideoAnalysisManager:
             raise ValueError("Upload analysis rates must be finite and positive")
         self.analysis_fps = analysis_fps
         self.heavy_fps = heavy_fps
+        self.gemini_reviewer = gemini_reviewer or GeminiVideoReviewer()
         self._lock = threading.RLock()
         self._jobs: dict[str, _VideoJob] = {}
 
-    def submit(self, input_path: Path, filename: str) -> dict:
+    def submit(self, input_path: Path, filename: str, *, review_with_gemini: bool = False) -> dict:
         self.cleanup_expired()
         with self._lock:
             input_path = self._safe_source_path(input_path)
@@ -179,6 +184,7 @@ class VideoAnalysisManager:
                 input_path=input_path,
                 state=VideoAnalysisState.QUEUED,
                 created_at=datetime.now(timezone.utc).isoformat(),
+                gemini_review_status="pending" if review_with_gemini else "not_requested",
             )
             job.thread = threading.Thread(
                 target=self._run_job,
@@ -215,7 +221,36 @@ class VideoAnalysisManager:
                 },
                 "events": list(job.events),
                 "error_message": job.error_message,
+                "action_model_status": job.action_model_status,
+                "gemini_review_status": job.gemini_review_status,
             }
+
+    def save_to_history(self, job_id: str) -> None:
+        with self._lock:
+            job = self._get_job(job_id)
+            if job.state != VideoAnalysisState.COMPLETED:
+                raise VideoAnalysisError("Wait for video analysis to finish before saving its results")
+            incidents = [{
+                "event_id": event["event_id"],
+                "event_type": event["event_type"],
+                "timestamp_seconds": event["timestamp_seconds"],
+                "end_timestamp_seconds": event.get("end_timestamp_seconds", event["timestamp_seconds"]),
+                "description": event.get("description"),
+                "verification_status": "needs_review",
+                "evidence_source": event.get("provenance"),
+            } for event in job.events if event.get("is_threat")]
+            values = (job.job_id, job.filename, job.created_at, job.action_model_status,
+                      job.gemini_review_status, json.dumps(incidents))
+        connection = self.connection_factory()
+        try:
+            with connection:
+                connection.execute(
+                    """INSERT INTO surveillance_upload_history VALUES (?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(job_id) DO NOTHING""",
+                    values,
+                )
+        finally:
+            connection.close()
 
     def latest_frame(self, job_id: str) -> bytes | None:
         self.cleanup_expired()
@@ -394,6 +429,7 @@ class VideoAnalysisManager:
                     if event.get("is_threat"):
                         event["provenance"] = next((t.provenance for t in sample.threats
                             if t.threat_type == event["event_type"]), "unspecified")
+                        event["verification_status"] = "needs_review"
                     else:
                         track = next((t for t in sample.tracks if t.track_id == event["track_id"]), None)
                         if track and track.attributes:
@@ -433,6 +469,7 @@ class VideoAnalysisManager:
                         else None
                     )
                     job.latest_frame_jpeg = encoded_bytes
+                    job.action_model_status = analyzer.action_model_status
                     job.events = list(collector.events)
                     job.known_events = collector.total_known_events
                     job.unknown_events = collector.total_unknown_events
@@ -445,6 +482,8 @@ class VideoAnalysisManager:
                 raise RuntimeError(
                     "Uploaded video did not contain any readable frames"
                 )
+            if job.gemini_review_status == "pending" and not job.cancel_event.is_set():
+                self._review_incidents(job, frame_index, input_fps)
             with self._lock:
                 if job.cancel_event.is_set():
                     job.state = VideoAnalysisState.CANCELLED
@@ -494,6 +533,44 @@ class VideoAnalysisManager:
             raise VideoAnalysisNotFoundError("Video-analysis job not found")
         return job
 
+    def _review_incidents(self, job: _VideoJob, frames: int, fps: float) -> None:
+        with self._lock:
+            job.gemini_review_status = "reviewing"
+        try:
+            incidents = self.gemini_reviewer.review(job.input_path, frames / fps, job.cancel_event)
+        except Exception:
+            logger.warning("Gemini video review failed")
+            with self._lock:
+                job.gemini_review_status = "failed"
+            return
+        with self._lock:
+            if job.cancel_event.is_set():
+                job.gemini_review_status = "cancelled"
+                return
+            for incident in incidents:
+                start = incident["timestamp_seconds"]
+                end = incident["end_timestamp_seconds"]
+                candidates = [
+                    event for event in job.events
+                    if event["event_type"] == incident["event_type"]
+                    and start - 1 <= event["timestamp_seconds"] <= end + 1
+                ]
+                shared = {
+                    **incident, "is_threat": True,
+                    "provenance": incident["evidence_source"],
+                    "frame_index": min(frames - 1, round(start * fps)),
+                }
+                if candidates:
+                    candidates[0].update(shared)
+                else:
+                    job.events.append({
+                        **shared, "event_id": uuid4().hex, "track_id": None, "status": None,
+                        "member_id": None, "member_name": None, "similarity": None,
+                    })
+                    job.threat_events += 1
+            job.events.sort(key=lambda event: event["timestamp_seconds"])
+            job.gemini_review_status = "completed"
+
     @staticmethod
     def _status_dict(job: _VideoJob) -> dict:
         return {
@@ -508,6 +585,8 @@ class VideoAnalysisManager:
             "created_at": job.created_at,
             "completed_at": job.completed_at,
             "error_message": job.error_message,
+            "action_model_status": job.action_model_status,
+            "gemini_review_status": job.gemini_review_status,
         }
 
     def _delete_input_file(self, path: Path) -> None:

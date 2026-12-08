@@ -53,6 +53,7 @@ class ThreatType(StrEnum):
     ROBBERY_BACKPACK = "robbery_backpack"
     ROBBERY_PHONE = "robbery_phone"
     ROBBERY_MOTORBIKE = "robbery_motorbike"
+    ROBBERY_VEHICLE = "robbery_vehicle"
     SHOOTING = "shooting"
 
 

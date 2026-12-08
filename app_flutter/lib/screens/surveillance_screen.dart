@@ -48,6 +48,8 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
   List<ZonePointModel> _draftZonePoints = const [];
   Uint8List? _frame;
   VideoAnalysisStatusModel? _videoStatus;
+  bool _reviewWithGemini = false;
+  String? _savedHistoryJobId;
   VideoAnalysisResultsModel? _videoResults;
   UploadedVideoAnalysisModel? _videoAnalysis;
   Duration _videoPosition = Duration.zero;
@@ -372,6 +374,7 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
   }
 
   Future<void> _pickAndAnalyze() async {
+    final reviewWithGemini = _reviewWithGemini;
     final FilePickerResult? picked;
     try {
       picked = await FilePicker.platform.pickFiles(
@@ -397,10 +400,12 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
         length: file.size,
         bytes: file.bytes,
         filename: file.name,
+        reviewWithGemini: reviewWithGemini,
       );
       if (!mounted) return;
       setState(() {
         _videoStatus = status;
+        _reviewWithGemini = false;
         _videoResults = null;
         _videoAnalysis = null;
         _videoPosition = Duration.zero;
@@ -744,12 +749,24 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
                 ),
                 const SizedBox(height: AppSpacing.xs),
                 Text(
-                  'Temporary mode: events and frames are not saved to history.',
+                  'Video playback is temporary. Save incident notes to ask about them in Q&A.',
                   style: Theme.of(
                     context,
                   ).textTheme.bodyMedium?.copyWith(color: AppColors.textMuted),
                 ),
                 const SizedBox(height: AppSpacing.lg),
+                CheckboxListTile(
+                  contentPadding: EdgeInsets.zero,
+                  value: _reviewWithGemini,
+                  onChanged: _busy || status != null
+                      ? null
+                      : (value) =>
+                            setState(() => _reviewWithGemini = value ?? false),
+                  title: const Text('Review with Gemini'),
+                  subtitle: const Text(
+                    'Sends this video and its audio to Google.',
+                  ),
+                ),
                 FilledButton.icon(
                   onPressed: !_busy && status == null ? _pickAndAnalyze : null,
                   icon: Icon(Icons.upload_file),
@@ -772,13 +789,41 @@ class _SurveillanceScreenState extends State<SurveillanceScreen> {
                 if (status != null) ...[
                   const SizedBox(height: AppSpacing.lg),
                   _VideoStatusDetails(status: status),
+                  if (status.state == 'completed') ...[
+                    const SizedBox(height: AppSpacing.sm),
+                    OutlinedButton.icon(
+                      onPressed: _busy || _savedHistoryJobId == status.jobId
+                          ? null
+                          : () => _guard(() async {
+                              await _service.saveVideoJobToHistory(
+                                status.jobId,
+                              );
+                              if (mounted) {
+                                setState(
+                                  () => _savedHistoryJobId = status.jobId,
+                                );
+                              }
+                            }),
+                      icon: const Icon(Icons.history),
+                      label: Text(
+                        _savedHistoryJobId == status.jobId
+                            ? 'Saved to Q&A history'
+                            : 'Save to Q&A history',
+                      ),
+                    ),
+                  ],
                 ],
               ],
             ),
           ),
         ),
         const SizedBox(height: AppSpacing.md),
-        _VideoDetectionSummary(results: _videoResults),
+        _VideoDetectionSummary(
+          results: _videoResults,
+          onReview: (event) => _videoPlayerKey.currentState?.seekTo(
+            Duration(milliseconds: (event.timestampSeconds * 1000).round()),
+          ),
+        ),
       ],
     );
   }
@@ -1097,6 +1142,22 @@ class _VideoStatusDetails extends StatelessWidget {
             ),
           ],
         ),
+        if (status.actionModelStatus == 'unavailable' ||
+            status.actionModelStatus == 'partial' ||
+            (status.state == 'completed' &&
+                status.actionModelStatus == 'not_evaluated')) ...[
+          const SizedBox(height: AppSpacing.sm),
+          Text(
+            status.actionModelStatus == 'partial'
+                ? 'Action recognition ran on only part of this video.'
+                : 'Local action recognition was unavailable for this video.',
+          ),
+        ],
+        if (status.geminiReviewStatus != null &&
+            status.geminiReviewStatus != 'not_requested') ...[
+          const SizedBox(height: AppSpacing.sm),
+          Text('Gemini review: ${status.geminiReviewStatus}'),
+        ],
         if (status.errorMessage != null && status.errorMessage!.isNotEmpty) ...[
           const SizedBox(height: AppSpacing.md),
           Text(
@@ -1437,9 +1498,10 @@ class _ZoneDraftPainter extends CustomPainter {
 }
 
 class _VideoDetectionSummary extends StatelessWidget {
-  const _VideoDetectionSummary({required this.results});
+  const _VideoDetectionSummary({required this.results, required this.onReview});
 
   final VideoAnalysisResultsModel? results;
+  final ValueChanged<TemporaryVideoEventModel> onReview;
 
   @override
   Widget build(BuildContext context) {
@@ -1477,7 +1539,7 @@ class _VideoDetectionSummary extends StatelessWidget {
                   if (results!.threatEvents > 0)
                     StatusBadge(
                       icon: Icons.gpp_maybe,
-                      label: '${results!.threatEvents} threats',
+                      label: '${results!.threatEvents} incidents to review',
                       tone: StatusBadgeTone.danger,
                     ),
                 ],
@@ -1485,16 +1547,19 @@ class _VideoDetectionSummary extends StatelessWidget {
             ],
             const SizedBox(height: AppSpacing.md),
             if (events.isEmpty)
-              const EmptyPanel(
+              EmptyPanel(
                 icon: Icons.manage_search,
-                title: 'No temporary events',
-                message: 'Choose a video to show analysis events here.',
+                title: 'No events reported',
+                message: results == null
+                    ? 'Choose a video to start analysis.'
+                    : 'Check the analysis status above for the review coverage.',
                 compact: true,
               )
             else
               ...events.reversed.map(
                 (event) => _VideoEventTile(
                   event,
+                  onReview: () => onReview(event),
                   title: event.isThreat
                       ? event.eventType.replaceAll('_', ' ')
                       : unknownLabels.labelForEvent(event),
@@ -1591,10 +1656,15 @@ class _DetectionTile extends StatelessWidget {
 }
 
 class _VideoEventTile extends StatelessWidget {
-  const _VideoEventTile(this.event, {required this.title});
+  const _VideoEventTile(
+    this.event, {
+    required this.title,
+    required this.onReview,
+  });
 
   final TemporaryVideoEventModel event;
   final String title;
+  final VoidCallback onReview;
 
   @override
   Widget build(BuildContext context) {
@@ -1602,6 +1672,7 @@ class _VideoEventTile extends StatelessWidget {
       padding: const EdgeInsets.only(bottom: AppSpacing.sm),
       child: ListTile(
         contentPadding: EdgeInsets.zero,
+        onTap: onReview,
         leading: event.snapshotUrl != null
             ? ClipRRect(
                 borderRadius: BorderRadius.circular(AppRadii.sm),
@@ -1628,10 +1699,11 @@ class _VideoEventTile extends StatelessWidget {
         subtitle: Text(
           '${event.timestampSeconds.toStringAsFixed(1)}s · '
           '${event.detectedLabel ?? event.eventType.replaceAll('_', ' ')}'
-          '${event.confidence == null ? '' : ' · ${(event.confidence! * 100).toStringAsFixed(1)}%'}',
+          '${event.confidence == null ? '' : ' · ${(event.confidence! * 100).toStringAsFixed(1)}%'}'
+          '${event.description == null ? '' : '\n${event.description}'}',
         ),
         trailing: StatusBadge(
-          label: event.isThreat ? 'threat' : (event.status ?? 'event'),
+          label: event.isThreat ? 'Needs review' : (event.status ?? 'event'),
           tone: event.isThreat
               ? StatusBadgeTone.danger
               : event.status == 'known'

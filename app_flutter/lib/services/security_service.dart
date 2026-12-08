@@ -56,8 +56,10 @@ class SecurityService {
     return true;
   }
 
-  Future<List<CameraModel>> listCameras() async {
-    final response = await _get(_uri('/cameras'));
+  Future<List<CameraModel>> listCameras({bool includeInactive = false}) async {
+    final response = await _get(
+      _uri('/cameras', includeInactive ? {'include_inactive': 'true'} : null),
+    );
     _ensureSuccess(response);
     return (_jsonList(response))
         .map((item) => CameraModel.fromJson(item as Map<String, dynamic>))
@@ -166,8 +168,10 @@ class SecurityService {
     int? length,
     Uint8List? bytes,
     required String filename,
+    bool reviewWithGemini = false,
   }) async {
     final request = http.MultipartRequest('POST', _uri('/video-analysis'));
+    if (reviewWithGemini) request.fields['review_with_gemini'] = 'true';
     if (stream != null && length != null) {
       request.files.add(
         http.MultipartFile(
@@ -234,6 +238,13 @@ class SecurityService {
 
   Future<void> deleteVideoJob(String jobId) async {
     final response = await _delete(_uri('/video-analysis/$jobId'));
+    _ensureSuccess(response);
+  }
+
+  Future<void> saveVideoJobToHistory(String jobId) async {
+    final response = await _post(
+      _uri('/video-analysis/$jobId/save-to-history'),
+    );
     _ensureSuccess(response);
   }
 

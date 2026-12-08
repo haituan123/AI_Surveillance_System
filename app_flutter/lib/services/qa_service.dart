@@ -96,6 +96,9 @@ class QAService {
     int? cameraId,
     String? sessionOrVideoId,
     List<String>? sessionOrVideoIds,
+    bool cameraHistory = false,
+    bool surveillanceUploadHistory = false,
+    bool allConversationUploads = false,
     String responseLanguage = 'vi',
   }) async {
     late final http.Response response;
@@ -109,6 +112,12 @@ class QAService {
           'camera_id': cameraId,
           'session_or_video_id': sessionOrVideoId,
           'session_or_video_ids': sessionOrVideoIds,
+          if (cameraHistory) ...{
+            'camera_history': true,
+            'timezone_offset_minutes': DateTime.now().timeZoneOffset.inMinutes,
+          },
+          if (allConversationUploads) 'all_conversation_uploads': true,
+          if (surveillanceUploadHistory) 'surveillance_upload_history': true,
           'response_language': responseLanguage,
         }),
         // The backend can try both the primary and fallback Gemini models.

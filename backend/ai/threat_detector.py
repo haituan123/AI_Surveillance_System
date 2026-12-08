@@ -49,6 +49,9 @@ SURVEILLANCE_OBJECT_CLASSES = {
     "bicycle": EntityType.OBJECT,
     "bike": EntityType.OBJECT,
     "scooter": EntityType.OBJECT,
+    "car": EntityType.OBJECT,
+    "truck": EntityType.OBJECT,
+    "van": EntityType.OBJECT,
     # Bags & Luggage
     "backpack": EntityType.OBJECT,
     "handbag": EntityType.OBJECT,

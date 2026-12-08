@@ -90,16 +90,13 @@ def _migrate_video_frames_null_camera(connection: sqlite3.Connection) -> None:
 
 def _migrate_danger_threats_types(connection: sqlite3.Connection) -> None:
     """Migrate danger_threats CHECK constraint to include new threat types."""
+    row = connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='danger_threats'"
+    ).fetchone()
+    if not row or not row[0] or "robbery_vehicle" in row[0]:
+        return
+    connection.execute("SAVEPOINT migrate_danger_threat_types")
     try:
-        row = connection.execute(
-            "SELECT sql FROM sqlite_master WHERE type='table' AND name='danger_threats'"
-        ).fetchone()
-        if not row or not row[0]:
-            return
-        sql = row[0]
-        if "fighting" in sql:
-            return
-        connection.execute("PRAGMA foreign_keys = OFF")
         connection.execute(
             """
             CREATE TABLE danger_threats_migrated (
@@ -107,7 +104,8 @@ def _migrate_danger_threats_types(connection: sqlite3.Connection) -> None:
                 frame_id INTEGER NOT NULL,
                 threat_type TEXT NOT NULL CHECK(threat_type IN (
                     'knife_threat', 'weapon_drawn', 'fire_smoke', 'theft', 'violence',
-                    'fighting', 'robbery_backpack', 'robbery_phone', 'robbery_motorbike', 'shooting'
+                    'fighting', 'robbery_backpack', 'robbery_phone', 'robbery_motorbike',
+                    'robbery_vehicle', 'shooting'
                 )),
                 confidence REAL NOT NULL,
                 snapshot_path TEXT NOT NULL,
@@ -132,9 +130,11 @@ def _migrate_danger_threats_types(connection: sqlite3.Connection) -> None:
         connection.execute("ALTER TABLE danger_threats_migrated RENAME TO danger_threats")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_danger_threats_type ON danger_threats(threat_type, created_at DESC)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_danger_threats_frame ON danger_threats(frame_id)")
-        connection.execute("PRAGMA foreign_keys = ON")
     except Exception:
-        pass
+        connection.execute("ROLLBACK TO SAVEPOINT migrate_danger_threat_types")
+        raise
+    finally:
+        connection.execute("RELEASE SAVEPOINT migrate_danger_threat_types")
 
 
 def _ensure_column(
@@ -157,6 +157,16 @@ def _ensure_column(
 
 def create_schema(connection: sqlite3.Connection) -> None:
     connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS surveillance_upload_history (
+            job_id TEXT PRIMARY KEY,
+            filename TEXT NOT NULL,
+            uploaded_at TEXT NOT NULL,
+            action_model_status TEXT NOT NULL,
+            gemini_review_status TEXT NOT NULL,
+            incidents_json TEXT NOT NULL
+        )
+    """)
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS people (
@@ -361,6 +371,7 @@ def create_schema(connection: sqlite3.Connection) -> None:
             clothing_top_color TEXT,
             clothing_bottom_color TEXT,
             accessories_json TEXT,
+            observed_accessories_json TEXT,
             movement_direction TEXT,
             action_label TEXT,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -369,6 +380,7 @@ def create_schema(connection: sqlite3.Connection) -> None:
         ) 
         """
     )
+    _ensure_column(connection, "detected_entities", "observed_accessories_json", "TEXT")
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS danger_threats (
@@ -376,7 +388,8 @@ def create_schema(connection: sqlite3.Connection) -> None:
             frame_id INTEGER NOT NULL,
             threat_type TEXT NOT NULL CHECK(threat_type IN (
                 'knife_threat', 'weapon_drawn', 'fire_smoke', 'theft', 'violence',
-                'fighting', 'robbery_backpack', 'robbery_phone', 'robbery_motorbike', 'shooting'
+                'fighting', 'robbery_backpack', 'robbery_phone', 'robbery_motorbike',
+                'robbery_vehicle', 'shooting'
             )),
             confidence REAL NOT NULL,
             snapshot_path TEXT NOT NULL,

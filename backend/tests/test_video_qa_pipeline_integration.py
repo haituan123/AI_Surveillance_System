@@ -193,10 +193,9 @@ class VideoQAPipelineIntegrationTestCase(unittest.TestCase):
         self.assertGreater(msg_bag.evidences[0].confidence, 0.0)
 
     # ------------------------------------------------------------------
-    # Test 2: Motorcycle robbery saved to danger_threats & security_events
+    # Test 2: Motorcycle proximity remains an object observation
     # ------------------------------------------------------------------
-    def test_motorcycle_robbery_saved_to_db(self):
-        """Person overlapping with motorcycle → ROBBERY_MOTORBIKE threat saved."""
+    def test_motorcycle_overlap_is_not_saved_as_robbery(self):
         video_id = "test_vid_motorbike"
         frame = _make_frame()
 
@@ -229,23 +228,14 @@ class VideoQAPipelineIntegrationTestCase(unittest.TestCase):
         ).fetchall()
         threat_types = {t["threat_type"] for t in threats}
 
-        self.assertTrue(
-            "robbery_motorbike" in threat_types or "theft" in threat_types,
-            f"Expected robbery_motorbike or theft in threats, got: {threat_types}",
-        )
-        for t in threats:
-            self.assertGreater(float(t["confidence"]), 0.0)
+        self.assertFalse(threat_types & {"robbery_motorbike", "theft"})
 
         events = self.connection.execute(
             "SELECT event_type, confidence FROM security_events WHERE session_or_video_id = ?",
             (video_id,),
         ).fetchall()
-        self.assertGreater(len(events), 0, "security_events must have events for motorcycle robbery")
         event_types = {e["event_type"] for e in events}
-        self.assertTrue(
-            event_types & {"robbery_motorbike", "possible_theft"},
-            f"Expected robbery_motorbike or possible_theft in security_events, got: {event_types}",
-        )
+        self.assertFalse(event_types & {"robbery_motorbike", "possible_theft"})
 
     # ------------------------------------------------------------------
     # Test 3: Fire/flame visual detection → FIRE_SMOKE threat saved

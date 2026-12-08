@@ -7,7 +7,7 @@ services:
       target: backend
     init: true
     ports:
-      - "${BACKEND_PORT:-8000}:8000"
+      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
     env_file:
       - docker/backend.env
     environment:
@@ -21,6 +21,7 @@ services:
       # Temporary Surveillance uploads only; these do not control playback speed.
       UPLOAD_VIDEO_ANALYSIS_FPS: "${UPLOAD_VIDEO_ANALYSIS_FPS:-8}"
       UPLOAD_VIDEO_HEAVY_FPS: "${UPLOAD_VIDEO_HEAVY_FPS:-2}"
+      UPLOAD_VIDEO_ACTION_MODEL: "${UPLOAD_VIDEO_ACTION_MODEL:-}"
     volumes:
       - backend_database:/app/backend/database
       - backend_data:/app/backend/data
@@ -41,12 +42,12 @@ services:
         BACKEND_URL: /api
     init: true
     ports:
-      - "${FRONTEND_PORT:-8080}:80"
+      - "127.0.0.1:${FRONTEND_PORT:-8080}:80"
     depends_on:
       backend:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost/"]
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/"]
       interval: 30s
       timeout: 10s
       retries: 5

@@ -158,7 +158,7 @@ class LiveSurveillanceManagerTestCase(unittest.TestCase):
 
     def test_start_process_stop_and_persist_known_state_once(self):
         started = self.manager.start(self.camera_id)
-        self.wait_for(lambda: self.manager.status().frames_processed >= 2)
+        self.wait_for(lambda: self.manager.status().frames_processed >= 2 and self.manager.latest_analysis() is not None)
 
         latest = self.manager.latest_analysis()
         frame = self.manager.latest_frame_jpeg()
@@ -215,7 +215,7 @@ class LiveSurveillanceManagerTestCase(unittest.TestCase):
         self.addCleanup(manager.shutdown)
 
         started = manager.start(self.camera_id)
-        self.wait_for(lambda: manager.status().frames_processed >= 2)
+        self.wait_for(lambda: len(indexer.calls) > 0)
         manager.stop()
 
         self.assertGreaterEqual(len(indexer.calls), 1)

@@ -146,12 +146,6 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
 
     expect(find.text('Surveillance Video Q&A'), findsOneWidget);
-    expect(
-      find.text(
-        'Choose a video, ask questions, and review timestamped evidence',
-      ),
-      findsOneWidget,
-    );
     expect(find.text('Add video'), findsWidgets);
     expect(find.text('No videos yet'), findsWidgets);
     expect(find.text('Suggestions'), findsNothing);
@@ -159,7 +153,7 @@ void main() {
       find.text('Did anyone take the backpack from the table?'),
       findsNothing,
     );
-    expect(find.text('Scope: No videos yet'), findsOneWidget);
+    expect(find.textContaining('Scope:'), findsNothing);
 
     expect(find.text('Hỏi đáp video giám sát'), findsNothing);
     expect(find.text('Thêm video'), findsNothing);

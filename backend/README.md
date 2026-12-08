@@ -14,6 +14,8 @@ docker compose up --build
 This starts the FastAPI backend on `http://localhost:8000` and the Flutter web
 client on `http://localhost:8080`. Runtime database, data, and model files are
 stored in Docker volumes so a fresh clone does not need manual directory setup.
+Both published ports bind to loopback. A shared-network deployment requires an
+authenticated gateway in front of the app.
 
 ## Install
 
@@ -58,6 +60,28 @@ backend/data/snapshots/
 backend/data/test_videos/
 backend/data/temp_uploads/
 ```
+
+### Surveillance upload action recognition
+
+Set `UPLOAD_VIDEO_ACTION_MODEL` to a local VideoMAE classification checkpoint
+to enable action classification for Surveillance uploads. The checkpoint must include labels for
+the actions you want reported, such as `firearm discharge`,
+`backpack snatching`, `motorcycle robbery`, or `carjacking`.
+Without an action model, uploads still report object detections and possible
+snatches backed by changes in object association between tracked people.
+The API continues to return Surveillance uploads as temporary analysis jobs.
+The upload status reports whether action recognition ran for the job.
+
+In the Surveillance upload screen, **Review with Gemini** optionally sends the
+selected video and its audio to Google's Files API using the configured
+`GEMINI_API_KEY` and `GEMINI_MODEL`. The option resets after each submission.
+The backend requests deletion of the uploaded provider copy after the review.
+Review results are incident candidates. Select one to seek to its clip offset.
+
+After analysis completes, **Save to Q&A history** stores incident notes with the
+source filename, upload time, clip offsets, and review status. The video file
+and frames retain the temporary upload lifecycle. In Video Q&A, select
+**Uploaded videos**, then **Saved review notes**.
 
 ## Run
 

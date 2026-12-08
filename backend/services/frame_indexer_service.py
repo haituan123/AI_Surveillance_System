@@ -17,6 +17,7 @@ from backend.ai.threat_detector import (
 from backend.app.config import SNAPSHOTS_DIR, serialize_storage_path
 from backend.app.models import EntityType, ThreatType
 from backend.services.security_event_aggregator import SecurityEventAggregator
+from backend.services.uploaded_video_analyzer import UploadedActionVerifier
 
 
 PERSON_ACCESSORY_LABELS = {
@@ -52,9 +53,10 @@ class FrameIndexerService:
             confidence_threshold=0.10,
             weapon_confidence_threshold=0.10,
         )
-        self.action_verifier = action_verifier or ActionVerifier()
+        self.action_verifier = action_verifier or UploadedActionVerifier()
         self._aggregators: dict[str, SecurityEventAggregator] = {}
         self._frame_buffers: dict[str, list[np.ndarray]] = {}
+        self._next_action_check: dict[str, float] = {}
         self._track_identities: dict[tuple[str, int], int] = {}
         self._track_accessories: dict[tuple[str, int], list[dict[str, Any]]] = {}
         self._track_colors: dict[tuple[str, int], list[tuple[str, str]]] = {}
@@ -70,6 +72,7 @@ class FrameIndexerService:
         analysis: FrameAnalysis,
         raw_object_detections: list[dict[str, Any]] | None = None,
         scene_caption_en: str | None = None,
+        capture_snapshot: bool = True,
     ) -> int:
         """Indexes one frame, its people, objects, and any detected threats."""
         person_boxes = [track.bounding_box for track in analysis.tracks]
@@ -79,100 +82,29 @@ class FrameIndexerService:
             frame_bgr=frame_bgr,
         )
 
-        # Buffer recent frames for temporal action analysis (VideoMAE / ActionVerifier)
+        # Object proximity is evidence of an observation, not an incident.
+        theft_proposals = {
+            ThreatType.THEFT, ThreatType.ROBBERY_BACKPACK, ThreatType.ROBBERY_PHONE,
+            ThreatType.ROBBERY_MOTORBIKE, ThreatType.ROBBERY_VEHICLE,
+        }
+        threat_events = [event for event in threat_events if event.threat_type not in theft_proposals]
+
         buffer = self._frame_buffers.setdefault(session_or_video_id, [])
-        buffer.append(frame_bgr)
+        buffer.append(cv2.resize(frame_bgr, (320, 180)))
         if len(buffer) > 16:
             buffer.pop(0)
-
-        # Check interaction: Two or more people in close proximity -> Verify fighting
-        if len(analysis.tracks) >= 2:
-            for i in range(len(analysis.tracks)):
-                for j in range(i + 1, len(analysis.tracks)):
-                    b1 = analysis.tracks[i].bounding_box
-                    b2 = analysis.tracks[j].bounding_box
-                    if (max(b1.x1, b2.x1) < min(b1.x2, b2.x2) + 200) and (max(b1.y1, b2.y1) < min(b1.y2, b2.y2) + 200):
-                        u_box = BoundingBox(
-                            min(b1.x1, b2.x1),
-                            min(b1.y1, b2.y1),
-                            max(b1.x2, b2.x2),
-                            max(b1.y2, b2.y2),
-                        )
-                        act_res = self.action_verifier.verify_clip(
-                            buffer,
-                            interaction_box=u_box,
-                            suspected_action=ThreatType.FIGHTING,
-                        )
-                        if act_res.is_suspicious and act_res.action_type in [ThreatType.FIGHTING, ThreatType.VIOLENCE, "fighting"]:
-                            threat_events.append(
-                                ThreatEvent(
-                                    threat_type=ThreatType.FIGHTING,
-                                    confidence=act_res.confidence,
-                                    description_en=act_res.description_en,
-                                    bounding_box=u_box,
-                                )
-                            )
-                            break
-        elif len(analysis.tracks) == 1 and len(buffer) >= 2:
-            # Single merged track during close wrestling/altercation
-            b1 = analysis.tracks[0].bounding_box
-            act_res = self.action_verifier.verify_clip(
-                buffer,
-                interaction_box=b1,
-                suspected_action=ThreatType.FIGHTING,
-            )
-            if act_res.is_suspicious and act_res.action_type in [ThreatType.FIGHTING, ThreatType.VIOLENCE, "fighting"]:
-                threat_events.append(
-                    ThreatEvent(
-                        threat_type=ThreatType.FIGHTING,
-                        confidence=act_res.confidence,
-                        description_en=act_res.description_en,
-                        bounding_box=b1,
-                    )
-                )
-
-        # Check interaction: Weapon drawn or muzzle flash / shooting
-        for threat in list(threat_events):
-            if threat.threat_type == ThreatType.WEAPON_DRAWN:
-                act_res = self.action_verifier.verify_clip(
-                    buffer,
-                    interaction_box=threat.bounding_box,
-                    suspected_action=ThreatType.SHOOTING,
-                )
-                if act_res.is_suspicious and act_res.action_type in [ThreatType.SHOOTING, "shooting"]:
-                    threat_events.append(
-                        ThreatEvent(
-                            threat_type=ThreatType.SHOOTING,
-                            confidence=act_res.confidence,
-                            description_en=act_res.description_en,
-                            bounding_box=threat.bounding_box,
-                        )
-                    )
-
-        # Check sudden muzzle flash or intense kinetic recoil in armed confrontations
-        if analysis.tracks and len(buffer) >= 2:
-            gray_prev = cv2.cvtColor(buffer[-2], cv2.COLOR_BGR2GRAY)
-            gray_curr = cv2.cvtColor(buffer[-1], cv2.COLOR_BGR2GRAY)
-            diff_val = float(np.mean(cv2.absdiff(gray_prev, gray_curr)))
-            if diff_val > 18.0:
-                pbox = analysis.tracks[0].bounding_box
-                conf = round(min(0.96, max(0.75, 0.65 + (diff_val / 80.0) * 0.35)), 2)
-                threat_events.append(
-                    ThreatEvent(
-                        threat_type=ThreatType.SHOOTING,
-                        confidence=conf,
-                        description_en="Active shooting or firearm discharge confirmed via rapid flash and kinetic recoil",
-                        bounding_box=pbox,
-                    )
-                )
-                threat_events.append(
-                    ThreatEvent(
-                        threat_type=ThreatType.WEAPON_DRAWN,
-                        confidence=conf,
-                        description_en="Firearm or weapon drawn during shooting",
-                        bounding_box=pbox,
-                    )
-                )
+        if len(buffer) >= 8 and timestamp_seconds >= self._next_action_check.get(session_or_video_id, 0):
+            self._next_action_check[session_or_video_id] = timestamp_seconds + 0.5
+            action = self.action_verifier.verify_clip(buffer)
+            if action.is_suspicious:
+                try:
+                    action_type = ThreatType(action.action_type)
+                except ValueError:
+                    action_type = None
+                if action_type is not None:
+                    threat_events.append(ThreatEvent(
+                        action_type, action.confidence, action.description_en,
+                    ))
 
         # Detect glasses / eyewear accessory for each person
         for track in analysis.tracks:
@@ -210,7 +142,7 @@ class FrameIndexerService:
         frame_snapshot_path = ""
 
         # Lưu ảnh snapshot nếu có người hoặc có threat
-        if person_count > 0 or threat_events:
+        if threat_events or (person_count > 0 and capture_snapshot):
             self.snapshots_dir.mkdir(parents=True, exist_ok=True)
             snapshot_filename = f"frame_{session_or_video_id}_{frame_number}_{int(timestamp_seconds*1000)}.jpg"
             full_path = self.snapshots_dir / snapshot_filename
@@ -285,10 +217,10 @@ class FrameIndexerService:
                 INSERT INTO detected_entities (
                     frame_id, track_id, member_id, entity_type, label,
                     bbox_json, confidence, clothing_top_color,
-                    clothing_bottom_color, accessories_json,
+                    clothing_bottom_color, accessories_json, observed_accessories_json,
                     movement_direction, action_label
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     frame_id,
@@ -301,6 +233,7 @@ class FrameIndexerService:
                     top_color,
                     bottom_color,
                     json.dumps(effective_accs, ensure_ascii=False),
+                    json.dumps(curr_accs, ensure_ascii=False),
                     attrs.movement_direction,
                     attrs.action_label,
                 ),
@@ -440,6 +373,7 @@ class FrameIndexerService:
                 self.connection,
                 session_or_video_id=session_or_video_id,
                 min_confirmations=1,
+                model_version="evidence-v2",
             )
         return self._aggregators[session_or_video_id]
 
@@ -493,6 +427,7 @@ class FrameIndexerService:
             if agg is not None:
                 agg.flush()
             self._frame_buffers.pop(session_or_video_id, None)
+            self._next_action_check.pop(session_or_video_id, None)
             for k in list(self._track_identities.keys()):
                 if k[0] == session_or_video_id:
                     self._track_identities.pop(k, None)
@@ -503,6 +438,7 @@ class FrameIndexerService:
                 agg.flush()
             self._aggregators.clear()
             self._frame_buffers.clear()
+            self._next_action_check.clear()
             self._track_identities.clear()
             self._track_accessories.clear()
             self._track_colors.clear()

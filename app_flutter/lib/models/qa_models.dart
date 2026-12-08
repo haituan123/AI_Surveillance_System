@@ -12,6 +12,9 @@ class QAEvidenceModel {
     this.detectedLabel,
     this.confidence,
     this.sourceVideoId,
+    this.occurredAt,
+    this.cameraName,
+    this.cameraLocation,
   });
 
   final int id;
@@ -26,6 +29,9 @@ class QAEvidenceModel {
   final String? detectedLabel;
   final double? confidence;
   final String? sourceVideoId;
+  final String? occurredAt;
+  final String? cameraName;
+  final String? cameraLocation;
 
   factory QAEvidenceModel.fromJson(Map<String, dynamic> json) {
     return QAEvidenceModel(
@@ -43,6 +49,9 @@ class QAEvidenceModel {
       detectedLabel: json['detected_label'] as String?,
       confidence: (json['confidence'] as num?)?.toDouble(),
       sourceVideoId: json['source_video_id'] as String?,
+      occurredAt: json['occurred_at'] as String?,
+      cameraName: json['camera_name'] as String?,
+      cameraLocation: json['camera_location'] as String?,
     );
   }
 

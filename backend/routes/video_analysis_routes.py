@@ -3,7 +3,7 @@ from uuid import uuid4
 import mimetypes
 import re
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
 from starlette.background import BackgroundTask
 
@@ -78,11 +78,14 @@ async def _save_temporary_upload(upload: UploadFile) -> Path:
 @router.post("", response_model=VideoAnalysisStatus, status_code=202)
 async def submit_video_analysis(
     file: UploadFile = File(...),
+    review_with_gemini: bool = Form(False),
     manager: VideoAnalysisManager = Depends(get_video_analysis_manager),
     surveillance: LiveSurveillanceManager = Depends(
         get_surveillance_manager
     ),
 ):
+    if review_with_gemini and not manager.gemini_reviewer.api_key:
+        raise HTTPException(status_code=503, detail="Gemini video review is unavailable")
     if surveillance.status().running:
         raise HTTPException(
             status_code=409,
@@ -91,6 +94,8 @@ async def submit_video_analysis(
 
     path = await _save_temporary_upload(file)
     try:
+        if review_with_gemini:
+            return manager.submit(path, file.filename or path.name, review_with_gemini=True)
         return manager.submit(path, file.filename or path.name)
     except VideoAnalysisBusyError as exc:
         if path.exists():
@@ -111,6 +116,19 @@ def get_video_analysis_status(
         return manager.status(job_id)
     except VideoAnalysisNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/{job_id}/save-to-history", status_code=204)
+def save_video_analysis_history(
+    job_id: str, manager: VideoAnalysisManager = Depends(get_video_analysis_manager),
+) -> Response:
+    try:
+        manager.save_to_history(job_id)
+    except VideoAnalysisNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except VideoAnalysisError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return Response(status_code=204)
 
 
 @router.get("/{job_id}/results", response_model=VideoAnalysisResults)

@@ -3,32 +3,69 @@ from collections import deque
 from dataclasses import asdict
 import math
 import logging
+import re
 
 import cv2
 
-from backend.ai.action_detector import ActionVerifier
+from backend.ai.action_detector import ActionResult, ActionVerifier
 from backend.ai.attribute_extractor import AttributeExtractor
-from backend.ai.contracts import BoundingBox
+from backend.ai.person_tracker import YoloByteTracker
 from backend.ai.threat_detector import ThreatAndObjectDetector, ThreatEvent
+from backend.app.config import UPLOAD_VIDEO_ACTION_MODEL
 from backend.app.models import ThreatType
 from backend.app.schemas import VideoAnalysisSample
 
 logger = logging.getLogger(__name__)
+
+_OBJECT_INCIDENTS = {
+    **dict.fromkeys(("backpack", "handbag", "bag", "suitcase"), ThreatType.ROBBERY_BACKPACK),
+    **dict.fromkeys(("cell phone", "phone", "laptop"), ThreatType.ROBBERY_PHONE),
+    **dict.fromkeys(("motorcycle", "motorbike", "bicycle", "bike", "scooter"), ThreatType.ROBBERY_MOTORBIKE),
+    **dict.fromkeys(("car", "truck", "van"), ThreatType.ROBBERY_VEHICLE),
+}
 
 
 class UploadedActionVerifier(ActionVerifier):
     """Record the branch actually used, including inference fallback."""
     provenance = "unavailable"
 
+    def __init__(self, model_name: str = UPLOAD_VIDEO_ACTION_MODEL):
+        super().__init__(model_name=model_name)
+
+    def _lazy_init(self) -> bool:
+        return bool(self.model_name) and super()._lazy_init()
+
     def _infer_videomae(self, *args, **kwargs):
         result = super()._infer_videomae(*args, **kwargs)
         self.provenance = "model_label_mapping"
         return result
 
-    def _heuristic_action_verification(self, *args, **kwargs):
-        result = super()._heuristic_action_verification(*args, **kwargs)
-        self.provenance = "heuristic"
-        return result
+    def _heuristic_action_verification(self, frames, *, interaction_box=None, suspected_action=None):
+        self.provenance = "unavailable"
+        return ActionResult("normal", 0.0, False, "Action model unavailable", interaction_box)
+
+    def _classify_model_label(self, label, pred_conf, interaction_box, suspected_action):
+        label = re.sub(r"[\s_-]+", " ", label.strip().lower())
+        if label in {"shooting", "gunshot", "gunfire", "shooting gun", "shooting a gun", "firing a gun", "firearm discharge"}:
+            action = ThreatType.SHOOTING
+        elif label in {"fighting", "fight", "physical fight", "assault", "punching person"}:
+            action = ThreatType.FIGHTING
+        elif label in {"violence", "violent assault"}:
+            action = ThreatType.VIOLENCE
+        elif label in {"backpack robbery", "robbery backpack", "backpack snatching", "bag snatching"}:
+            action = ThreatType.ROBBERY_BACKPACK
+        elif label in {"robbery motorbike", "motorcycle robbery", "motorbike theft"}:
+            action = ThreatType.ROBBERY_MOTORBIKE
+        elif label in {"carjacking", "vehicle robbery", "robbery vehicle", "car theft"}:
+            action = ThreatType.ROBBERY_VEHICLE
+        elif label in {"snatching", "stealing", "theft", "robbery"}:
+            action = suspected_action if suspected_action in _OBJECT_INCIDENTS.values() else ThreatType.THEFT
+        else:
+            action = "normal"
+        return ActionResult(
+            action, round(pred_conf, 2), action != "normal" and pred_conf >= self.confidence_threshold,
+            label, interaction_box,
+        )
 
 
 class UploadedVideoAnalyzer:
@@ -47,6 +84,8 @@ class UploadedVideoAnalyzer:
         self.detector = ThreatAndObjectDetector()
         self.verifier = action_verifier or UploadedActionVerifier()
         self.object_available = True
+        self.previous_objects = []
+        self.action_model_status = "not_evaluated"
 
     def due(self, timestamp):
         return timestamp + 1e-9 >= self.next_analysis
@@ -78,40 +117,44 @@ class UploadedVideoAnalyzer:
             raw = []
             if self.object_available and hasattr(tracker, "detect_objects"):
                 try:
-                    raw = tracker.detect_objects(frame)
+                    if isinstance(tracker, YoloByteTracker):
+                        raw = tracker.detect_objects(frame, confidence=0.15)
+                    else:
+                        raw = tracker.detect_objects(frame)
                 except Exception as exc:
                     # Optional object detection failure must not stop identity analysis.
                     self.object_available = False
                     logger.warning("Uploaded-video object analysis disabled: %s", exc)
             objects, threats = self.detector.evaluate_detections(raw,
                 person_boxes=[track.bounding_box for track in analysis.tracks], frame_bgr=frame)
-            if analysis.tracks and len(self.frames) >= 2:
+            incident_types = set(_OBJECT_INCIDENTS.values()) | {ThreatType.THEFT}
+            threats = [threat for threat in threats if threat.threat_type not in incident_types]
+            transfer_events, object_candidates = self._object_interactions(objects, analysis.tracks)
+            threats.extend(transfer_events)
+            if len(self.frames) >= 2:
                 boxes = [track.bounding_box for track in analysis.tracks]
-                box = BoundingBox(min(b.x1 for b in boxes), min(b.y1 for b in boxes),
-                                  max(b.x2 for b in boxes), max(b.y2 for b in boxes))
-                small_box = BoundingBox(int(box.x1 * 320 / width), int(box.y1 * 180 / height),
-                                       int(box.x2 * 320 / width), int(box.y2 * 180 / height))
-                suspected = None
-                if any(t.threat_type == ThreatType.WEAPON_DRAWN for t in threats):
-                    suspected = ThreatType.SHOOTING
-                elif any(t.threat_type == ThreatType.THEFT for t in threats):
-                    suspected = ThreatType.THEFT
-                elif any(max(a.x1, b.x1) < min(a.x2, b.x2) and
-                         max(a.y1, b.y1) < min(a.y2, b.y2)
-                         for i, a in enumerate(boxes) for b in boxes[i + 1:]):
-                    suspected = ThreatType.FIGHTING
+                suspected = next(iter(object_candidates)) if len(object_candidates) == 1 else None
                 try:
                     result = self.verifier.verify_clip(tuple(self.frames),
-                        interaction_box=small_box, suspected_action=suspected)
+                        suspected_action=suspected)
                 except Exception as exc:
                     logger.warning("Uploaded-video action verification unavailable: %s", exc)
                     result = None
+                available = result is not None and getattr(self.verifier, "provenance", None) != "unavailable"
+                status = "available" if available else "unavailable"
+                if self.action_model_status == "not_evaluated":
+                    self.action_model_status = status
+                elif self.action_model_status != status:
+                    self.action_model_status = "partial"
                 if result is not None and result.is_suspicious:
                     label = str(result.action_type)
                     actions.append({"label": label, "confidence": result.confidence,
                         "description": result.description_en,
                         "provenance": getattr(self.verifier, "provenance", "unspecified")})
-                    if label in {value.value for value in ThreatType}:
+                    if label in {value.value for value in ThreatType} and not any(
+                        t.threat_type.value == label for t in threats
+                    ):
+                        box = boxes[0] if len(boxes) == 1 else None
                         threats.append(ThreatEvent(ThreatType(label), result.confidence,
                                                   result.description_en, box))
 
@@ -120,7 +163,8 @@ class UploadedVideoAnalyzer:
                 if action["label"] == threat.threat_type.value:
                     return action["provenance"]
             if threat.threat_type in {ThreatType.THEFT, ThreatType.ROBBERY_BACKPACK,
-                    ThreatType.ROBBERY_PHONE, ThreatType.ROBBERY_MOTORBIKE} or "visual flame" in threat.description_en:
+                    ThreatType.ROBBERY_PHONE, ThreatType.ROBBERY_MOTORBIKE,
+                    ThreatType.ROBBERY_VEHICLE} or "visual flame" in threat.description_en:
                 return "heuristic"
             return "object_model_rule"
 
@@ -144,6 +188,51 @@ class UploadedVideoAnalyzer:
                 obj.provenance = "heuristic"
         return analysis, sample, threats
 
+    def _object_interactions(self, objects, tracks):
+        current = []
+        candidates = set()
+        events = []
+        for obj in objects:
+            incident = _OBJECT_INCIDENTS.get(obj.label)
+            if incident is None:
+                continue
+            box = obj.bounding_box
+            nearby = [
+                track.track_id for track in tracks
+                if self.detector._is_interacting(track.bounding_box, box, obj.label)
+            ]
+            owner = nearby[0] if len(nearby) == 1 else None
+            if nearby:
+                candidates.add(incident)
+            current.append((obj, owner))
+            if owner is None:
+                continue
+            cx, cy = (box.x1 + box.x2) / 2, (box.y1 + box.y2) / 2
+            size = max(box.x2 - box.x1, box.y2 - box.y1, 1)
+            matches = []
+            for old, old_owner in self.previous_objects:
+                if old.label != obj.label:
+                    continue
+                old_box = old.bounding_box
+                distance = math.hypot(cx - (old_box.x1 + old_box.x2) / 2,
+                                      cy - (old_box.y1 + old_box.y2) / 2)
+                if distance <= size:
+                    matches.append((distance, old, old_owner))
+            # An item leaving the frame with its carrier is not a transfer.
+            if len(matches) == 1:
+                distance, old, old_owner = matches[0]
+                if (old_owner is not None and old_owner != owner
+                        and any(track.track_id == old_owner for track in tracks)
+                        and distance >= size * 0.20):
+                    events.append(ThreatEvent(
+                        incident, min(old.confidence, obj.confidence),
+                        f"Possible {incident.value.replace('_', ' ')}: {obj.label} changed association between two people",
+                        box,
+                    ))
+        self.previous_objects = current
+        return events, candidates
+
     def reset(self):
         self.frames.clear()
         self.attributes.movement_tracker.reset()
+        self.previous_objects.clear()

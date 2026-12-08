@@ -85,6 +85,9 @@ class UploadedVideoPlayer extends StatefulWidget {
 }
 
 class UploadedVideoPlayerState extends State<UploadedVideoPlayer> {
+  Future<void> seekTo(Duration position) =>
+      _control(() => _playback.seek(position));
+
   late final UploadedPlayback _playback;
   final List<StreamSubscription<dynamic>> _subscriptions = [];
   Duration _position = Duration.zero, _duration = Duration.zero;

@@ -233,7 +233,7 @@ class FrameIndexerServiceTestCase(unittest.TestCase):
         self.assertGreater(events[0]["confidence"], 0.0)
         self.assertEqual(events[0]["snapshot_path"], vf["frame_path"])
 
-    def test_index_frame_saves_motorbike_and_robbery(self):
+    def test_index_frame_saves_objects_without_turning_overlap_into_robbery(self):
         frame = np.zeros((100, 100, 3), dtype=np.uint8)
         analysis = FrameAnalysis(
             frame_index=2,
@@ -274,9 +274,7 @@ class FrameIndexerServiceTestCase(unittest.TestCase):
 
         threats = self.connection.execute("SELECT * FROM danger_threats WHERE frame_id = ?", (frame_id,)).fetchall()
         threat_types = {r["threat_type"] for r in threats}
-        self.assertTrue(ThreatType.ROBBERY_BACKPACK in threat_types or ThreatType.THEFT in threat_types)
-        for t in threats:
-            self.assertGreater(t["confidence"], 0.0)
+        self.assertFalse(threat_types & {ThreatType.ROBBERY_BACKPACK, ThreatType.THEFT, ThreatType.ROBBERY_MOTORBIKE})
 
     def test_frame_without_image_does_not_create_snapshot_directory(self):
         self.assertFalse(self.service.snapshots_dir.exists())

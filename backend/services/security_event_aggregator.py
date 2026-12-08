@@ -17,6 +17,7 @@ EVENT_TYPE_MAP = {
     "robbery_backpack": "robbery_backpack",
     "robbery_phone": "robbery_phone",
     "robbery_motorbike": "robbery_motorbike",
+    "robbery_vehicle": "robbery_vehicle",
 }
 
 

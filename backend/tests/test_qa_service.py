@@ -276,6 +276,10 @@ class QAServiceTestCase(unittest.TestCase):
                 "taking_object",
             ),
         )
+        self.connection.execute(
+            "UPDATE detected_entities SET observed_accessories_json = accessories_json WHERE frame_id = ?",
+            (self.frame_id,),
+        )
 
         # Seed danger threat (cầm dao)
         self.connection.execute(

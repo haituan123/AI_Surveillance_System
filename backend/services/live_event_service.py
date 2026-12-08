@@ -136,7 +136,7 @@ class LiveEventRecorder:
         camera_id: int,
         camera_name: str = "",
         snapshots_dir: Path = SNAPSHOTS_DIR,
-        live_snapshots_dir: Path = LIVE_SNAPSHOTS_DIR,
+        live_snapshots_dir: Path | None = None,
         unknown_confirmation_frames: int = UNKNOWN_CONFIRMATION_FRAMES,
         alert_cooldown_seconds: float = ALERT_COOLDOWN_SECONDS,
         restricted_zones: list[RestrictedZone] | None = None,
@@ -158,7 +158,11 @@ class LiveEventRecorder:
         self.camera_id = camera_id
         self.camera_name = camera_name
         self.snapshots_dir = snapshots_dir
-        self.live_snapshots_dir = live_snapshots_dir
+        self.live_snapshots_dir = (
+            live_snapshots_dir if live_snapshots_dir is not None
+            else LIVE_SNAPSHOTS_DIR if snapshots_dir == SNAPSHOTS_DIR
+            else snapshots_dir / "video_streams"
+        )
         self.unknown_confirmation_frames = unknown_confirmation_frames
         self.alert_cooldown_seconds = alert_cooldown_seconds
         self.restricted_zones = restricted_zones or []
@@ -276,14 +280,13 @@ class LiveEventRecorder:
                     if alert[0] is track
                 ]
                 if not track_alerts:
-                    known_snapshot_path = None
-                    if track.status is DetectionStatus.KNOWN:
-                        known_snapshot_path = self._save_snapshot(
+                    if track.status is DetectionStatus.KNOWN and "known" not in snapshot_by_type:
+                        snapshot_by_type["known"] = self._save_snapshot(
                             annotated_frame_jpeg,
                             analysis,
                             alert_type="known",
                         )
-                    self._insert_detection_log(track, known_snapshot_path, detected_at)
+                    self._insert_detection_log(track, snapshot_by_type.get("known"), detected_at)
                     continue
 
                 if not snapshot_by_type:

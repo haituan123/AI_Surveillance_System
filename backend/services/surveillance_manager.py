@@ -107,9 +107,7 @@ class LiveSurveillanceManager:
         self.event_recorder_factory = (
             event_recorder_factory or self._build_event_recorder
         )
-        self.frame_indexer_factory = frame_indexer_factory or (
-            lambda connection: FrameIndexerService(connection)
-        )
+        self.frame_indexer_factory = frame_indexer_factory
         self.live_qa_analysis_fps = max(0.0, float(live_qa_analysis_fps))
         self.read_failure_limit = read_failure_limit
         self.stop_timeout_seconds = stop_timeout_seconds
@@ -292,7 +290,7 @@ class LiveSurveillanceManager:
         connection = self.connection_factory()
         capture = None
         runtime = None
-        frame_indexer = None
+        ai_thread = None
         restricted_zones: list[RestrictedZone] = []
         started = time.perf_counter()
         error_message = None
@@ -309,24 +307,6 @@ class LiveSurveillanceManager:
             restricted_zones = zone_service.list_active_restricted_zones(
                 camera_id
             )
-            event_recorder = self.event_recorder_factory(
-                connection,
-                session_id,
-                camera_id,
-                restricted_zones,
-                camera_name,
-            )
-            if self.live_qa_analysis_fps > 0:
-                try:
-                    cam_snap_dir = camera_snapshot_dir(camera_id, camera_name)
-                    frame_indexer = FrameIndexerService(
-                        connection,
-                        snapshots_dir=cam_snap_dir,
-                    )
-                except Exception:
-                    logger.exception(
-                        "Could not initialize live Q&A indexing; surveillance will continue"
-                    )
             live_source_id = f"live_session_{session_id}"
             next_qa_index_at = 0.0
             qa_index_failed = False
@@ -345,8 +325,9 @@ class LiveSurveillanceManager:
 
             def _ai_worker() -> None:
                 nonlocal restricted_zones, next_qa_index_at, qa_index_failed
-                ai_conn = self.connection_factory()
+                ai_conn = None
                 try:
+                    ai_conn = self.connection_factory()
                     ai_zone_service = ZoneService(ai_conn)
                     ai_event_recorder = self.event_recorder_factory(
                         ai_conn,
@@ -358,10 +339,12 @@ class LiveSurveillanceManager:
                     ai_indexer = None
                     if self.live_qa_analysis_fps > 0:
                         try:
-                            cam_snap_dir = camera_snapshot_dir(camera_id, camera_name)
-                            ai_indexer = FrameIndexerService(
-                                ai_conn,
-                                snapshots_dir=cam_snap_dir,
+                            ai_indexer = (
+                                self.frame_indexer_factory(ai_conn)
+                                if self.frame_indexer_factory is not None
+                                else FrameIndexerService(
+                                    ai_conn, snapshots_dir=camera_snapshot_dir(camera_id, camera_name),
+                                )
                             )
                         except Exception:
                             logger.exception(
@@ -369,8 +352,9 @@ class LiveSurveillanceManager:
                             )
 
                     last_processed_idx = -1
+                    next_sighting_snapshot_at = 0.0
                     live_frame_buffer = []
-                    from backend.ai.action_detector import ActionVerifier
+                    from backend.services.uploaded_video_analyzer import UploadedActionVerifier
                     from backend.ai.threat_detector import ThreatAndObjectDetector, ThreatEvent
                     from backend.ai.contracts import BoundingBox
                     from backend.app.models import ThreatType
@@ -380,7 +364,7 @@ class LiveSurveillanceManager:
                         confidence_threshold=0.15,
                         weapon_confidence_threshold=0.15,
                     )
-                    live_action_verifier = ActionVerifier()
+                    live_action_verifier = UploadedActionVerifier()
 
                     while not stop_event.is_set():
                         with self._lock:
@@ -441,11 +425,19 @@ class LiveSurveillanceManager:
 
                                 # 1. Detect threats in-memory BEFORE writing to DB
                                 person_boxes = [t.bounding_box for t in analysis.tracks]
-                                _, pre_threats = live_threat_detector.evaluate_detections(
+                                observed_objects, pre_threats = live_threat_detector.evaluate_detections(
                                     raw_detections,
                                     person_boxes=person_boxes,
                                     frame_bgr=pending_frame,
                                 )
+                                pre_threats = [
+                                    event for event in pre_threats
+                                    if event.threat_type not in {
+                                        ThreatType.THEFT, ThreatType.ROBBERY_BACKPACK,
+                                        ThreatType.ROBBERY_PHONE, ThreatType.ROBBERY_MOTORBIKE,
+                                        ThreatType.ROBBERY_VEHICLE,
+                                    }
+                                ]
 
                                 # 2. Check VideoMAE / ActionVerifier for fighting
                                 if len(analysis.tracks) >= 2:
@@ -482,8 +474,8 @@ class LiveSurveillanceManager:
                                                     )
                                                     break
 
-                                # 3. Only persist to DB (objects, clothing, glasses, threats, alerts) if abnormal behavior detected
-                                if pre_threats:
+                                if analysis.tracks or observed_objects or pre_threats:
+                                    capture_snapshot = bool(pre_threats) or pending_elapsed >= next_sighting_snapshot_at
                                     ai_indexer.index_frame(
                                         pending_frame,
                                         camera_id=camera_id,
@@ -492,18 +484,14 @@ class LiveSurveillanceManager:
                                         frame_number=pending_idx,
                                         analysis=analysis,
                                         raw_object_detections=raw_detections,
+                                        capture_snapshot=capture_snapshot,
                                     )
-                                    if ok_enc:
-                                        ai_event_recorder.process_threats(
-                                            pre_threats,
-                                            analysis,
-                                            buf_enc.tobytes(),
-                                        )
-                                    with self._lock:
-                                        self._latest_threats = pre_threats
-                                else:
-                                    with self._lock:
-                                        self._latest_threats = []
+                                    if capture_snapshot and analysis.tracks:
+                                        next_sighting_snapshot_at = pending_elapsed + 10.0
+                                if pre_threats and ok_enc:
+                                    ai_event_recorder.process_threats(pre_threats, analysis, buf_enc.tobytes())
+                                with self._lock:
+                                    self._latest_threats = pre_threats
 
                                 next_qa_index_at = pending_elapsed + 1.0 / self.live_qa_analysis_fps
                             except Exception:
@@ -526,7 +514,8 @@ class LiveSurveillanceManager:
                     ai_error.append(exc)
                     logger.exception("Live AI worker failed")
                 finally:
-                    ai_conn.close()
+                    if ai_conn is not None:
+                        ai_conn.close()
 
             ai_thread = threading.Thread(
                 target=_ai_worker,
@@ -585,13 +574,17 @@ class LiveSurveillanceManager:
 
                 time.sleep(0.005)
 
-            ai_thread.join(timeout=self.stop_timeout_seconds)
-
         except Exception as exc:
             final_state = LiveSurveillanceState.FAILED
             error_message = str(exc)
             logger.exception("Live surveillance worker failed")
         finally:
+            stop_event.set()
+            if ai_thread is not None:
+                ai_thread.join(timeout=self.stop_timeout_seconds)
+                if ai_thread.is_alive():
+                    final_state = LiveSurveillanceState.FAILED
+                    error_message = error_message or "Live analysis did not stop before the timeout"
             if capture is not None:
                 try:
                     capture.release()
@@ -600,19 +593,13 @@ class LiveSurveillanceManager:
                 with self._lock:
                     if self._capture is capture:
                         self._capture = None
-            if runtime is not None:
+            if runtime is not None and (ai_thread is None or not ai_thread.is_alive()):
                 try:
                     runtime.engine.reset()
                 except Exception as exc:
                     if error_message is None:
                         final_state = LiveSurveillanceState.FAILED
                         error_message = f"Analysis cleanup failed: {exc}"
-            if frame_indexer is not None:
-                try:
-                    frame_indexer.flush(f"live_session_{session_id}")
-                    frame_indexer.reset()
-                except Exception:
-                    logger.exception("Live Q&A index cleanup failed")
 
             elapsed = max(time.perf_counter() - started, 1e-9)
             with self._lock:

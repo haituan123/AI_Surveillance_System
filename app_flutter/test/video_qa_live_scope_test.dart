@@ -115,8 +115,40 @@ void main() {
     expect(questions, hasLength(2));
     for (final question in questions) {
       expect(question['session_or_video_id'], isNull);
-      expect(question['session_or_video_ids'], ['clip-1', 'clip-2']);
+      expect(question['session_or_video_ids'], isNull);
+      expect(question['all_conversation_uploads'], true);
     }
+
+    await tester.tap(find.byKey(const ValueKey('qa-scope-category')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('qa-live-scope-option')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('qa-camera-history-option')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('qa-upload-scope-option')),
+      findsOneWidget,
+    );
+    expect(find.text('Saved review notes'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('qa-upload-scope-option')));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('qa-scope-detail')));
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(
+        of: find.byType(PopupMenuItem<String>),
+        matching: find.text('All videos (2)'),
+      ),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('Saved review notes'));
+    await tester.pumpAndSettle();
+    await ask('What happened in my saved notes?');
+    expect(questions.last['surveillance_upload_history'], true);
+    expect(questions.last['all_conversation_uploads'], isNull);
+    expect(questions.last['session_or_video_id'], isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -195,10 +227,7 @@ void main() {
     );
     await tester.pump(const Duration(milliseconds: 200));
 
-    expect(
-      find.textContaining('Ask about livestream: Lobby camera'),
-      findsWidgets,
-    );
+    expect(find.text('Lobby camera · Live'), findsWidgets);
     expect(find.byKey(const ValueKey('qa-live-preview')), findsOneWidget);
 
     await tester.enterText(
@@ -227,9 +256,23 @@ void main() {
     tester,
   ) async {
     int? startedCameraId;
+    final asked = <Map<String, dynamic>>[];
     final qaClient = MockClient((request) async {
       if (request.method == 'GET' && request.url.path == '/qa/conversations') {
         return http.Response('[]', 200);
+      }
+      if (request.method == 'POST' && request.url.path == '/qa/ask') {
+        asked.add(jsonDecode(request.body) as Map<String, dynamic>);
+        return http.Response(
+          jsonEncode({
+            'id': asked.length,
+            'conversation_id': 1,
+            'user_query_vi': asked.last['question'],
+            'response_vi': 'Historical observation',
+            'evidences': [],
+          }),
+          200,
+        );
       }
       return http.Response('Not found', 404);
     });
@@ -293,6 +336,17 @@ void main() {
 
     expect(find.textContaining('Livestream is stopped'), findsWidgets);
     expect(find.byKey(const ValueKey('qa-live-stopped-panel')), findsOneWidget);
+
+    await tester.enterText(
+      find.byKey(const ValueKey('qa-question-input')),
+      'When did the incident happen?',
+    );
+    await tester.tap(find.byKey(const ValueKey('qa-send-question')));
+    await tester.pumpAndSettle();
+    expect(asked.single['camera_history'], true);
+    expect(asked.single['camera_id'], 7);
+    expect(asked.single['session_or_video_id'], isNull);
+    expect(startedCameraId, isNull);
 
     await tester.tap(find.byKey(const ValueKey('qa-start-livestream')));
     await tester.pump(const Duration(milliseconds: 200));

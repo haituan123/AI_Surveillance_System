@@ -30,6 +30,9 @@ class VideoQAScreen extends StatefulWidget {
 class _VideoQAScreenState extends State<VideoQAScreen> {
   static const _textScaleBoost = 1.12;
   static const _liveScope = 'live';
+  static const _historyScope = 'camera_history';
+  static const _surveillanceUploadsScope = 'surveillance_upload_history';
+  static const _historyCameraPrefix = 'camera_history:';
 
   late final QAService _qaService = widget.qaService ?? QAService();
   late final SecurityService _securityService =
@@ -61,6 +64,7 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
 
   // Selected Scope Filter: 'all' or one uploaded videoId.
   String _selectedScope = 'all';
+  bool _scopeSelectedByUser = false;
 
   @override
   void initState() {
@@ -115,6 +119,23 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
       _liveStatus?.cameraId != null &&
       _liveStatus?.sessionId != null;
 
+  bool get _isHistoryScope =>
+      _selectedScope == _historyScope ||
+      _selectedScope.startsWith(_historyCameraPrefix);
+  bool get _isSurveillanceUploadScope =>
+      _selectedScope == _surveillanceUploadsScope;
+
+  CameraModel? get _historyCamera {
+    if (!_selectedScope.startsWith(_historyCameraPrefix)) return null;
+    final id = int.tryParse(
+      _selectedScope.substring(_historyCameraPrefix.length),
+    );
+    for (final camera in _cameras) {
+      if (camera.id == id) return camera;
+    }
+    return null;
+  }
+
   CameraModel? get _liveCamera {
     final cameraId = _liveStatus?.cameraId;
     if (cameraId != null) {
@@ -125,7 +146,7 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
     for (final camera in _cameras) {
       if (camera.isActive) return camera;
     }
-    return _cameras.isEmpty ? null : _cameras.first;
+    return null;
   }
 
   String? get _liveSessionSourceId {
@@ -136,14 +157,15 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
   Future<void> _loadLiveSource() async {
     try {
       final values = await Future.wait([
-        _securityService.listCameras(),
+        _securityService.listCameras(includeInactive: true),
         _securityService.surveillanceStatus(),
       ]);
       if (!mounted) return;
       setState(() {
         _cameras = values[0] as List<CameraModel>;
         _liveStatus = values[1] as SurveillanceStatusModel;
-        if (_cameras.isNotEmpty &&
+        if (!_scopeSelectedByUser &&
+            _cameras.any((camera) => camera.isActive) &&
             _uploadedVideos.isEmpty &&
             _selectedScope == 'all') {
           _selectedScope = _liveScope;
@@ -189,6 +211,8 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
         _uploadedVideos = detail.uploadedVideos;
         _videoPage = 0;
         if (_selectedScope != _liveScope &&
+            !_isHistoryScope &&
+            !_isSurveillanceUploadScope &&
             !_uploadedVideos.any((video) => video.videoId == _selectedScope)) {
           _selectedScope = 'all';
         }
@@ -398,10 +422,15 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
     final text = presetText ?? _questionController.text.trim();
     if (text.isEmpty || _sending) return;
 
-    if (_selectedScope == _liveScope && !_hasActiveLiveSource) {
-      _showSnackBar('Khởi động livestream trước khi đặt câu hỏi.');
+    final live = _selectedScope == _liveScope && _hasActiveLiveSource;
+    if (_selectedScope == _liveScope && !live && _liveCamera == null) {
+      _showSnackBar(
+        context.tr('Hãy chọn Lịch sử camera hoặc cấu hình webcam.'),
+      );
       return;
     }
+    final cameraHistory =
+        _isHistoryScope || (_selectedScope == _liveScope && !live);
 
     if (presetText == null) {
       _questionController.clear();
@@ -420,15 +449,21 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
       final responseMessage = await _qaService.askQuestion(
         question: text,
         conversationId: conversationId,
-        cameraId: _selectedScope == _liveScope ? _liveStatus?.cameraId : null,
-        sessionOrVideoId: _selectedScope == _liveScope
+        cameraId: live
+            ? _liveStatus?.cameraId
+            : _selectedScope == _liveScope
+            ? _liveCamera?.id
+            : _historyCamera?.id,
+        cameraHistory: cameraHistory,
+        surveillanceUploadHistory: _isSurveillanceUploadScope,
+        sessionOrVideoId: live
             ? _liveSessionSourceId
-            : _selectedScope == 'all'
+            : cameraHistory ||
+                  _isSurveillanceUploadScope ||
+                  _selectedScope == 'all'
             ? null
             : _selectedScope,
-        sessionOrVideoIds: _selectedScope == 'all'
-            ? _uploadedVideos.map((video) => video.videoId).toList()
-            : null,
+        allConversationUploads: _selectedScope == 'all',
         responseLanguage: context.appSettings.isVietnamese ? 'vi' : 'en',
       );
 
@@ -607,10 +642,6 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
                     color: AppColors.text,
                   ),
                 ),
-                Text(
-                  'Chọn video, đặt câu hỏi và kiểm tra bằng chứng theo thời gian',
-                  style: TextStyle(fontSize: 14, color: AppColors.textMuted),
-                ),
               ],
             ),
           ),
@@ -635,7 +666,7 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
 
   Widget _buildScopeAndPromptsBar() {
     return Container(
-      padding: const EdgeInsets.fromLTRB(24, 14, 24, 12),
+      padding: const EdgeInsets.fromLTRB(24, 10, 24, 10),
       color: AppColors.surface,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -667,177 +698,245 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
               ),
             ),
 
-          Row(
-            children: [
-              OutlinedButton.icon(
-                onPressed: _uploadingVideo ? null : _pickAndUploadVideo,
-                icon: _uploadingVideo
-                    ? const SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.add_rounded, size: 17),
-                label: Text(_uploadingVideo ? 'Đang tải...' : 'Thêm video'),
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: AppColors.teal,
-                  side: BorderSide(color: AppColors.borderStrong),
-                  minimumSize: const Size(48, 48),
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(AppRadii.sm),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: PopupMenuButton<String>(
-                  enabled: true,
-                  onSelected: (value) => setState(() {
-                    _selectedScope = value;
-                    if (value == 'all') _videoPage = 0;
-                    if (value != 'all') _showVideoRail = true;
-                  }),
-                  itemBuilder: (context) => [
-                    PopupMenuItem(
-                      key: const ValueKey('qa-live-scope-option'),
-                      value: _liveScope,
-                      child: Row(
-                        children: [
-                          Icon(
-                            _hasActiveLiveSource
-                                ? Icons.videocam
-                                : Icons.videocam_off_outlined,
-                            size: 17,
-                            color: _hasActiveLiveSource
-                                ? AppColors.danger
-                                : AppColors.textMuted,
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Text(
-                              _hasActiveLiveSource
-                                  ? 'Trực tiếp: ${_liveCamera?.name ?? 'Camera'}'
-                                  : _liveCamera == null
-                                  ? 'Livestream: Chưa cấu hình camera'
-                                  : 'Trực tiếp (đang dừng): ${_liveCamera!.name}',
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    if (_uploadedVideos.isNotEmpty) const PopupMenuDivider(),
-                    if (_uploadedVideos.isNotEmpty)
-                      PopupMenuItem(
-                        value: 'all',
-                        child: Row(
-                          children: [
-                            const Icon(Icons.grid_view_rounded, size: 17),
-                            const SizedBox(width: 10),
-                            Text('Tất cả video (${_uploadedVideos.length})'),
-                          ],
-                        ),
-                      ),
-                    if (_uploadedVideos.isNotEmpty) const PopupMenuDivider(),
-                    for (final video in _uploadedVideos)
-                      PopupMenuItem(
-                        value: video.videoId,
-                        child: Row(
-                          children: [
-                            Icon(
-                              video.isCompleted
-                                  ? Icons.check_circle
-                                  : video.isFailed
-                                  ? Icons.error
-                                  : Icons.pending,
-                              size: 16,
-                              color: video.isCompleted
-                                  ? AppColors.success
-                                  : video.isFailed
-                                  ? AppColors.danger
-                                  : AppColors.warning,
-                            ),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: Text(
-                                _videoDisplayName(video),
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                  ],
-                  child: Container(
-                    height: 48,
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    decoration: BoxDecoration(
-                      color: AppColors.surfaceSubtle,
-                      borderRadius: BorderRadius.circular(AppRadii.sm),
-                      border: Border.all(color: AppColors.border),
-                    ),
-                    child: Row(
-                      children: [
-                        Icon(
-                          _selectedScope == _liveScope
-                              ? Icons.videocam_outlined
-                              : _selectedScope == 'all'
-                              ? Icons.grid_view_rounded
-                              : Icons.play_circle_outline,
-                          size: 17,
-                          color: _selectedScope == _liveScope
-                              ? AppColors.danger
-                              : AppColors.teal,
-                        ),
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final compact = constraints.maxWidth < 540;
+              final detail = _selectedScope == _liveScope
+                  ? _buildLiveSourceStatus()
+                  : _buildScopeDetailPicker();
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(child: _buildScopeCategoryPicker()),
+                      if (!compact) ...[
                         const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            _scopeLabel(),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 14,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                        const Icon(Icons.expand_more, size: 18),
+                        Expanded(child: detail),
                       ],
-                    ),
+                      const SizedBox(width: 8),
+                      _buildSourceActions(compact),
+                    ],
                   ),
-                ),
-              ),
-              const SizedBox(width: 6),
-              IconButton(
-                onPressed: _uploadedVideos.isEmpty ? null : _showVideoLibrary,
-                icon: const Icon(Icons.video_library_outlined, size: 20),
-                tooltip: context.tr('Quản lý video'),
-              ),
-            ],
+                  if (compact) ...[const SizedBox(height: 8), detail],
+                ],
+              );
+            },
           ),
         ],
       ),
     );
   }
 
-  String _scopeLabel() {
-    if (_selectedScope == _liveScope) {
-      if (_hasActiveLiveSource) {
-        return 'Hỏi trên livestream: ${_liveCamera?.name ?? 'Camera'}';
+  void _selectScope(String scope) {
+    setState(() {
+      _scopeSelectedByUser = true;
+      _selectedScope = scope;
+      if (scope == 'all') {
+        _videoPage = 0;
+      } else if (scope == _liveScope || _videoForId(scope) != null) {
+        _showVideoRail = true;
       }
-      return _liveCamera == null
-          ? 'Livestream: Chưa cấu hình camera'
-          : 'Livestream đang dừng: ${_liveCamera!.name}';
-    }
-    if (_uploadedVideos.isEmpty) {
-      return 'Chưa có video';
-    }
-    if (_selectedScope == 'all') {
-      return 'Hỏi trên tất cả ${_uploadedVideos.length} video';
-    }
+    });
+  }
+
+  String _scopeCategoryLabel() {
+    if (_selectedScope == _liveScope) return context.tr('Camera trực tiếp');
+    if (_isHistoryScope) return context.tr('Lịch sử camera');
+    return context.tr('Video đã tải lên');
+  }
+
+  Widget _buildScopeCategoryPicker() {
+    return PopupMenuButton<String>(
+      key: const ValueKey('qa-scope-category'),
+      tooltip: context.tr('Chọn nguồn dữ liệu'),
+      initialValue: _selectedScope == _liveScope
+          ? _liveScope
+          : _isHistoryScope
+          ? _historyScope
+          : 'all',
+      onSelected: _selectScope,
+      itemBuilder: (context) => [
+        PopupMenuItem(
+          key: const ValueKey('qa-live-scope-option'),
+          value: _liveScope,
+          child: Text(context.tr('Camera trực tiếp')),
+        ),
+        PopupMenuItem(
+          key: const ValueKey('qa-camera-history-option'),
+          value: _historyScope,
+          child: Text(context.tr('Lịch sử camera')),
+        ),
+        PopupMenuItem(
+          key: const ValueKey('qa-upload-scope-option'),
+          value: 'all',
+          child: Text(context.tr('Video đã tải lên')),
+        ),
+      ],
+      child: _buildSourceControl(
+        label: _scopeCategoryLabel(),
+        icon: _selectedScope == _liveScope
+            ? Icons.videocam_outlined
+            : _isHistoryScope
+            ? Icons.history
+            : Icons.video_library_outlined,
+        primary: true,
+      ),
+    );
+  }
+
+  Widget _buildScopeDetailPicker() {
+    final allCameras = context.tr('Tất cả camera');
+    final allVideos =
+        "${context.tr('Tất cả video')} (${_uploadedVideos.length})";
+    final savedNotes = context.tr('Ghi chú giám sát đã lưu');
+    final label = _isHistoryScope
+        ? _historyCamera?.name ?? allCameras
+        : switch (_selectedScope) {
+            'all' => allVideos,
+            _surveillanceUploadsScope => savedNotes,
+            _ => _videoDisplayNameOrPlaceholder(),
+          };
+    return PopupMenuButton<String>(
+      key: const ValueKey('qa-scope-detail'),
+      tooltip: context.tr('Chọn mục để hỏi'),
+      initialValue: _selectedScope,
+      onSelected: _selectScope,
+      itemBuilder: (context) => _isHistoryScope
+          ? [
+              PopupMenuItem(value: _historyScope, child: Text(allCameras)),
+              for (final camera in _cameras)
+                PopupMenuItem(
+                  value: '$_historyCameraPrefix${camera.id}',
+                  child: Text(camera.name),
+                ),
+            ]
+          : [
+              PopupMenuItem(value: 'all', child: Text(allVideos)),
+              for (final video in _uploadedVideos)
+                PopupMenuItem(
+                  value: video.videoId,
+                  child: Text(
+                    _videoDisplayName(video),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              if (_uploadedVideos.isNotEmpty) const PopupMenuDivider(),
+              PopupMenuItem(
+                value: _surveillanceUploadsScope,
+                child: Text(savedNotes),
+              ),
+            ],
+      child: _buildSourceControl(label: label),
+    );
+  }
+
+  String _videoDisplayNameOrPlaceholder() {
     final video = _videoForId(_selectedScope);
-    return video == null ? 'Chọn video' : _videoDisplayName(video);
+    return video == null ? context.tr('Chọn video') : _videoDisplayName(video);
+  }
+
+  Widget _buildSourceControl({
+    required String label,
+    IconData? icon,
+    bool primary = false,
+  }) {
+    return Container(
+      height: 44,
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      decoration: BoxDecoration(
+        color: primary ? AppColors.tealSoft : AppColors.surfaceSubtle,
+        borderRadius: BorderRadius.circular(AppRadii.sm),
+        border: Border.all(
+          color: primary ? AppColors.tealMuted : AppColors.border,
+        ),
+      ),
+      child: Row(
+        children: [
+          if (icon != null) ...[
+            Icon(icon, size: 17, color: AppColors.tealDark),
+            const SizedBox(width: 8),
+          ],
+          Expanded(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 14,
+                fontWeight: FontWeight.w600,
+                color: primary ? AppColors.tealDark : AppColors.text,
+              ),
+            ),
+          ),
+          const SizedBox(width: 4),
+          Icon(Icons.expand_more, size: 17, color: AppColors.textMuted),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildLiveSourceStatus() {
+    final name = _liveCamera?.name;
+    if (name == null) {
+      return Text(
+        context.tr('Chưa cấu hình camera trực tiếp'),
+        style: TextStyle(fontSize: 13, color: AppColors.textMuted),
+      );
+    }
+    final live = _hasActiveLiveSource;
+    return Row(
+      children: [
+        Icon(
+          Icons.circle,
+          size: 7,
+          color: live ? AppColors.success : AppColors.textSubtle,
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            "$name · ${context.tr(live ? 'Đang phát' : 'Đã dừng')}",
+            overflow: TextOverflow.ellipsis,
+            maxLines: 1,
+            style: TextStyle(fontSize: 13, color: AppColors.textMuted),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSourceActions(bool compact) {
+    final addLabel = context.tr('Thêm video');
+    final addIcon = _uploadingVideo
+        ? const SizedBox(
+            width: 16,
+            height: 16,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          )
+        : const Icon(Icons.add_rounded, size: 20);
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (compact)
+          IconButton(
+            tooltip: addLabel,
+            onPressed: _uploadingVideo ? null : _pickAndUploadVideo,
+            icon: addIcon,
+          )
+        else
+          OutlinedButton.icon(
+            onPressed: _uploadingVideo ? null : _pickAndUploadVideo,
+            icon: addIcon,
+            label: Text(addLabel),
+            style: OutlinedButton.styleFrom(minimumSize: const Size(44, 44)),
+          ),
+        IconButton(
+          onPressed: _uploadedVideos.isEmpty ? null : _showVideoLibrary,
+          icon: const Icon(Icons.video_library_outlined, size: 20),
+          tooltip: context.tr('Quản lý video'),
+        ),
+      ],
+    );
   }
 
   String _videoDisplayName(QAUploadedVideoModel video) {
@@ -961,7 +1060,7 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
         evidence.sourceVideoId ??
         (_selectedScope == 'all' ? null : _selectedScope);
     if (sourceId?.startsWith('live_session_') == true) {
-      if (_selectedScope == _liveScope) {
+      if (_selectedScope == _liveScope && sourceId == _liveSessionSourceId) {
         setState(() => _showVideoRail = true);
       } else {
         await showDialog<void>(
@@ -969,7 +1068,21 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
           builder: (dialogContext) => AlertDialog(
             content: SizedBox(
               width: 560,
-              child: _hasActiveLiveSource
+              child: evidence.snapshotPath.isNotEmpty
+                  ? Image.network(
+                      '${ApiConfig.baseUrl}/qa/evidences/${evidence.id}/snapshot',
+                      fit: BoxFit.contain,
+                      errorBuilder: (_, error, stackTrace) => Center(
+                        child: Text(
+                          context.tr('Không tải được ảnh bằng chứng'),
+                        ),
+                      ),
+                    )
+                  : evidence.occurredAt != null
+                  ? Center(
+                      child: Text(formatBackendTimestamp(evidence.occurredAt)),
+                    )
+                  : _hasActiveLiveSource && sourceId == _liveSessionSourceId
                   ? _buildLivePreview(height: 300)
                   : Text('Livestream is stopped'),
             ),
@@ -1075,64 +1188,82 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
       color: AppColors.surfaceSubtle,
       padding: const EdgeInsets.all(12),
       child: Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              Icons.videocam_off_outlined,
-              color: AppColors.textSubtle,
-              size: 30,
-            ),
-            const SizedBox(height: 5),
-            Text(
-              camera == null
-                  ? 'Chưa cấu hình camera trực tiếp'
-                  : 'Livestream đang dừng',
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                color: AppColors.text,
-                fontWeight: FontWeight.w700,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.videocam_off_outlined,
+                color: AppColors.textSubtle,
+                size: 30,
               ),
-            ),
-            const SizedBox(height: 3),
-            Text(
-              camera == null
-                  ? 'Thêm camera trong trang Giám sát rồi quay lại đây.'
-                  : 'Bắt đầu livestream để đặt câu hỏi về hình ảnh trực tiếp.',
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              textAlign: TextAlign.center,
-              style: TextStyle(color: AppColors.textMuted, fontSize: 12),
-            ),
-            const SizedBox(height: 7),
-            if (camera != null)
-              ElevatedButton.icon(
-                key: const ValueKey('qa-start-livestream'),
-                onPressed: _startingLive ? null : _startLiveSource,
-                icon: _startingLive
-                    ? const SizedBox(
-                        width: 15,
-                        height: 15,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.play_arrow_rounded, size: 18),
-                label: Text(
-                  _startingLive ? 'Đang khởi động...' : 'Bắt đầu livestream',
+              const SizedBox(height: 5),
+              Text(
+                camera == null
+                    ? 'Chưa cấu hình camera trực tiếp'
+                    : 'Livestream đang dừng',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: AppColors.text,
+                  fontWeight: FontWeight.w700,
                 ),
-              )
-            else
-              OutlinedButton.icon(
-                onPressed: _loadLiveSource,
-                icon: const Icon(Icons.refresh_rounded, size: 17),
-                label: Text('Làm mới trạng thái'),
               ),
-          ],
+              const SizedBox(height: 3),
+              Text(
+                context.tr(
+                  camera == null
+                      ? 'Thêm camera trong trang Giám sát rồi quay lại đây.'
+                      : 'Bạn có thể hỏi về lịch sử camera khi livestream đang dừng.',
+                ),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.center,
+                style: TextStyle(color: AppColors.textMuted, fontSize: 12),
+              ),
+              const SizedBox(height: 7),
+              if (camera != null)
+                ElevatedButton.icon(
+                  key: const ValueKey('qa-start-livestream'),
+                  onPressed: _startingLive ? null : _startLiveSource,
+                  icon: _startingLive
+                      ? const SizedBox(
+                          width: 15,
+                          height: 15,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.play_arrow_rounded, size: 18),
+                  label: Text(
+                    _startingLive ? 'Đang khởi động...' : 'Bắt đầu livestream',
+                  ),
+                )
+              else
+                OutlinedButton.icon(
+                  onPressed: _loadLiveSource,
+                  icon: const Icon(Icons.refresh_rounded, size: 17),
+                  label: Text('Làm mới trạng thái'),
+                ),
+            ],
+          ),
         ),
       ),
     );
   }
 
   Widget _buildVideoWorkspace() {
+    if (_isSurveillanceUploadScope) {
+      return const Padding(
+        padding: EdgeInsets.all(16),
+        child: Text('Ask about incident notes saved from Surveillance.'),
+      );
+    }
+    if (_isHistoryScope) {
+      return Padding(
+        padding: const EdgeInsets.all(16),
+        child: Text(
+          context.tr('Hỏi về sự kiện, cảnh báo và lượt xuất hiện đã lưu.'),
+        ),
+      );
+    }
     if (_selectedScope == _liveScope) {
       return _hasActiveLiveSource
           ? _buildLivePreview(height: 160)
@@ -1360,7 +1491,9 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
                           const SizedBox(width: 8),
                           Expanded(
                             child: Text(
-                              _selectedScope == _liveScope
+                              _isHistoryScope || _isSurveillanceUploadScope
+                                  ? _scopeCategoryLabel()
+                                  : _selectedScope == _liveScope
                                   ? 'Livestream'
                                   : 'Video (${_uploadedVideos.length})',
                               style: TextStyle(
@@ -1381,7 +1514,12 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
                       ),
                     ),
                     Expanded(
-                      child: _selectedScope == _liveScope
+                      child: _isHistoryScope || _isSurveillanceUploadScope
+                          ? Align(
+                              alignment: AlignmentDirectional.topStart,
+                              child: _buildVideoWorkspace(),
+                            )
+                          : _selectedScope == _liveScope
                           ? Padding(
                               padding: const EdgeInsets.all(10),
                               child: _hasActiveLiveSource
@@ -2041,6 +2179,15 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
                 const SizedBox(height: 6),
               ],
               // Timestamp badge
+              if (ev.cameraName != null)
+                Text(
+                  [
+                    ev.cameraName!,
+                    if (ev.cameraLocation != null) ev.cameraLocation!,
+                  ].join(' · '),
+                ),
+              if (ev.occurredAt != null)
+                Text(formatBackendTimestamp(ev.occurredAt)),
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
                 decoration: BoxDecoration(
@@ -2149,90 +2296,63 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
           ),
         ],
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+      child: Row(
         children: [
-          Row(
-            children: [
-              Icon(Icons.filter_alt_outlined, size: 14, color: AppColors.teal),
-              const SizedBox(width: 5),
-              Expanded(
-                child: Text(
-                  'Phạm vi: ${_scopeLabel()}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: AppColors.textMuted,
-                  ),
+          Expanded(
+            child: TextField(
+              key: const ValueKey('qa-question-input'),
+              controller: _questionController,
+              decoration: InputDecoration(
+                hintText: context.tr('Đặt câu hỏi…'),
+                hintStyle: TextStyle(fontSize: 15, color: AppColors.textSubtle),
+                filled: true,
+                fillColor: AppColors.surfaceSubtle,
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 12,
+                ),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(AppRadii.md),
+                  borderSide: BorderSide(color: AppColors.border),
+                ),
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(AppRadii.md),
+                  borderSide: BorderSide(color: AppColors.border),
+                ),
+                focusedBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(AppRadii.md),
+                  borderSide: BorderSide(color: AppColors.teal, width: 1.5),
                 ),
               ),
-            ],
+              onSubmitted: (_) => _handleSend(),
+            ),
           ),
-          const SizedBox(height: 7),
-          Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  key: const ValueKey('qa-question-input'),
-                  controller: _questionController,
-                  decoration: InputDecoration(
-                    hintText: context.tr('Đặt câu hỏi về video đã chọn...'),
-                    hintStyle: TextStyle(
-                      fontSize: 15,
-                      color: AppColors.textSubtle,
-                    ),
-                    filled: true,
-                    fillColor: AppColors.surfaceSubtle,
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 12,
-                    ),
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(AppRadii.md),
-                      borderSide: BorderSide(color: AppColors.border),
-                    ),
-                    enabledBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(AppRadii.md),
-                      borderSide: BorderSide(color: AppColors.border),
-                    ),
-                    focusedBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(AppRadii.md),
-                      borderSide: BorderSide(color: AppColors.teal, width: 1.5),
-                    ),
-                  ),
-                  onSubmitted: (_) => _handleSend(),
+          const SizedBox(width: 10),
+          SizedBox(
+            height: 52,
+            width: 52,
+            child: ElevatedButton(
+              key: const ValueKey('qa-send-question'),
+              onPressed: _sending ? null : () => _handleSend(),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: AppColors.teal,
+                foregroundColor: Colors.white,
+                padding: EdgeInsets.zero,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(AppRadii.md),
                 ),
               ),
-              const SizedBox(width: 10),
-              SizedBox(
-                height: 52,
-                width: 52,
-                child: ElevatedButton(
-                  key: const ValueKey('qa-send-question'),
-                  onPressed: _sending ? null : () => _handleSend(),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: AppColors.teal,
-                    foregroundColor: Colors.white,
-                    padding: EdgeInsets.zero,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(AppRadii.md),
-                    ),
-                  ),
-                  child: _sending
-                      ? const SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(
-                            color: Colors.white,
-                            strokeWidth: 2,
-                          ),
-                        )
-                      : const Icon(Icons.arrow_upward_rounded, size: 21),
-                ),
-              ),
-            ],
+              child: _sending
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                        color: Colors.white,
+                        strokeWidth: 2,
+                      ),
+                    )
+                  : const Icon(Icons.arrow_upward_rounded, size: 21),
+            ),
           ),
         ],
       ),
@@ -2287,7 +2407,6 @@ class _QAVideoPlayerCard extends StatefulWidget {
     required this.contentUrl,
     required this.isQueryTarget,
     this.onSelectForQuery,
-    this.startPosition,
   });
 
   final QAUploadedVideoModel video;
@@ -2295,7 +2414,6 @@ class _QAVideoPlayerCard extends StatefulWidget {
   final String contentUrl;
   final bool isQueryTarget;
   final VoidCallback? onSelectForQuery;
-  final Duration? startPosition;
 
   @override
   State<_QAVideoPlayerCard> createState() => _QAVideoPlayerCardState();
@@ -2367,8 +2485,6 @@ class _QAVideoPlayerCardState extends State<_QAVideoPlayerCard> {
     });
     try {
       await _player.open(Media(widget.contentUrl), play: false);
-      final startPosition = widget.startPosition;
-      if (mounted && startPosition != null) await seekTo(startPosition);
       if (mounted) setState(() => _loading = false);
     } catch (e) {
       if (mounted) {

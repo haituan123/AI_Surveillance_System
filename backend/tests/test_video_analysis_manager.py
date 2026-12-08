@@ -116,6 +116,36 @@ class VideoAnalysisManagerTestCase(unittest.TestCase):
         path.write_bytes(b"temporary video")
         return path
 
+    def test_review_result_can_be_saved_and_queried_after_clearing_video(self):
+        from backend.app.schemas import QAAskRequest
+        from backend.services.qa_service import QAService
+
+        manager = self.make_manager()
+        manager.gemini_reviewer.review = lambda *_: [{
+            "event_type": "shooting", "timestamp_seconds": 0.04,
+            "end_timestamp_seconds": 0.16, "description": "The clip shows a firearm discharge.",
+            "evidence_source": "gemini_video", "verification_status": "needs_review",
+        }]
+        job_id = manager.submit(self.make_input(), "fixture.mp4", review_with_gemini=True)["job_id"]
+        status = self.wait_for_terminal(manager, job_id)
+        self.assertEqual(status["gemini_review_status"], "completed")
+        manager.save_to_history(job_id)
+        manager.save_to_history(job_id)
+        manager.delete(job_id)
+        db = self.connection_factory()
+        try:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM surveillance_upload_history").fetchone()[0], 1)
+            reply = QAService(db, api_key="").ask(QAAskRequest(
+                question="When was the shooting?",
+                surveillance_upload_history=True,
+                response_language="en",
+            ))
+            self.assertIn("Needs review", reply.response_vi)
+            self.assertIn("fixture.mp4", reply.response_vi)
+            self.assertEqual(reply.evidences, [])
+        finally:
+            db.close()
+
     def make_manager(self, *, capture_factory=None):
         if capture_factory is None:
             def capture_factory(path):

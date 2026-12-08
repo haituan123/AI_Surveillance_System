@@ -204,6 +204,8 @@ class VideoAnalysisStatusModel {
     this.totalFrames,
     this.progress,
     this.errorMessage,
+    this.actionModelStatus,
+    this.geminiReviewStatus,
   });
 
   factory VideoAnalysisStatusModel.fromJson(Map<String, dynamic> json) =>
@@ -217,6 +219,8 @@ class VideoAnalysisStatusModel {
         progress: (json['progress'] as num?)?.toDouble(),
         processingFps: (json['processing_fps'] as num).toDouble(),
         errorMessage: json['error_message'] as String?,
+        actionModelStatus: json['action_model_status'] as String?,
+        geminiReviewStatus: json['gemini_review_status'] as String?,
       );
 
   bool get isActive => state == 'queued' || state == 'running';
@@ -230,6 +234,8 @@ class VideoAnalysisStatusModel {
   final double? progress;
   final double processingFps;
   final String? errorMessage;
+  final String? actionModelStatus;
+  final String? geminiReviewStatus;
 }
 
 class TemporaryVideoEventModel {

@@ -114,8 +114,9 @@ class LiveEventRecorderTestCase(unittest.TestCase):
         ).fetchone()
         self.assertEqual(row["status"], "known")
         self.assertEqual(row["member_id"], self.member_id)
-        self.assertIsNone(row["snapshot_path"])
-        self.assertEqual(list(self.snapshots_dir.iterdir()), [])
+        known_files = list(self.snapshots_dir.rglob("*.jpg"))
+        self.assertEqual(len(known_files), 1)
+        self.assertEqual(Path(row["snapshot_path"]), known_files[0])
 
     def test_unknown_requires_confirmation_and_alerts_once_per_visible_track(self):
         recorder = self.recorder(confirmation=3, cooldown=10)
@@ -146,7 +147,7 @@ class LiveEventRecorderTestCase(unittest.TestCase):
         self.assertEqual(within_cooldown, [])
         self.assertEqual(repeated_after_cooldown, [])
         self.assertEqual(self.counts(), (1, 1))
-        self.assertEqual(len(list(self.snapshots_dir.glob("*.jpg"))), 1)
+        self.assertEqual(len(list(self.snapshots_dir.rglob("*.jpg"))), 1)
 
     def test_unknown_track_can_alert_again_after_it_disappears(self):
         recorder = self.recorder(confirmation=1, cooldown=3)
@@ -195,7 +196,7 @@ class LiveEventRecorderTestCase(unittest.TestCase):
             len({event.snapshot_path for event in events}),
             1,
         )
-        self.assertEqual(len(list(self.snapshots_dir.glob("*.jpg"))), 1)
+        self.assertEqual(len(list(self.snapshots_dir.rglob("*.jpg"))), 1)
 
     def test_database_failure_removes_new_snapshot(self):
         recorder = LiveEventRecorder(
@@ -212,7 +213,7 @@ class LiveEventRecorderTestCase(unittest.TestCase):
                 b"temporary-snapshot",
             )
 
-        self.assertEqual(list(self.snapshots_dir.iterdir()), [])
+        self.assertEqual(list(self.snapshots_dir.rglob("*.jpg")), [])
         self.assertEqual(self.counts(), (0, 0))
 
     def test_unknown_lingering_in_restricted_zone_creates_alert(self):

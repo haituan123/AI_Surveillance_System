@@ -36,6 +36,14 @@ from backend.services.qa_video_index_manager import (
     qa_video_index_manager,
 )
 from backend.services.qa_snapshot_storage import qa_video_snapshot_dir
+from backend.services.qa_history import (
+    camera_history_fallback,
+    collect_camera_history,
+    collect_surveillance_upload_history,
+    event_time,
+    register_question_relevance,
+    source_metadata,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -223,6 +231,7 @@ class QAService:
                         else None
                     ),
                     source_video_id=e["source_video_id"],
+                    **self._evidence_time(e["source_video_id"], e["start_timestamp"]),
                 )
                 for e in evidence_rows
             ]
@@ -275,7 +284,32 @@ class QAService:
         requested_ids = list(dict.fromkeys(request.session_or_video_ids or []))
         if request.session_or_video_id and request.session_or_video_id not in requested_ids:
             requested_ids.insert(0, request.session_or_video_id)
-        if requested_ids:
+        prior_messages = []
+        if request.conversation_id:
+            prior_messages = self.connection.execute(
+                """SELECT user_query_vi, response_vi FROM qa_messages
+                   WHERE conversation_id = ? ORDER BY id DESC LIMIT 4""",
+                (conv_id,),
+            ).fetchall()
+        if request.surveillance_upload_history:
+            context_data = collect_surveillance_upload_history(self.connection, request.question)
+        elif request.camera_history:
+            retrieval_question = request.question
+            if prior_messages and re.search(
+                r"\b(?:they|them|this person|that person|those events|người này|người đó|sự kiện đó)\b",
+                request.question.casefold(),
+            ):
+                retrieval_question += " " + prior_messages[0]["user_query_vi"]
+            context_data = collect_camera_history(
+                self.connection, retrieval_question, request.camera_id,
+                timezone_offset_minutes=request.timezone_offset_minutes,
+            )
+        elif request.all_conversation_uploads:
+            context_data = self._gather_surveillance_context(
+                camera_id=None, session_or_video_id=None, upload_conversation_id=conv_id,
+                question=request.question,
+            )
+        elif requested_ids:
             contexts = [
                 self._gather_surveillance_context(
                     camera_id=request.camera_id,
@@ -309,16 +343,12 @@ class QAService:
                 session_or_video_id=None,
             )
 
-        if self.api_key and request.conversation_id:
-            recent = self.connection.execute(
-                """SELECT user_query_vi, response_vi FROM qa_messages
-                   WHERE conversation_id = ? ORDER BY id DESC LIMIT 4""",
-                (conv_id,),
-            ).fetchall()
+        if self.api_key and prior_messages:
             context_data["recent_conversation"] = [
                 {"question": row["user_query_vi"][:1000], "reply": row["response_vi"][:1500]}
-                for row in reversed(recent)
+                for row in reversed(prior_messages)
             ]
+        self._attach_source_times(context_data)
 
         qa_result = self._reason_with_gemini(
             user_question=request.question,
@@ -327,6 +357,18 @@ class QAService:
         )
 
         returned_evidences = qa_result.get("evidences", [])
+        if request.surveillance_upload_history:
+            returned_evidences = []
+        elif request.camera_history:
+            available_frames = {
+                row.get("frame_id") or row.get("primary_frame_id")
+                for key in ("entities", "threats", "security_events")
+                for row in context_data.get(key, [])
+            }
+            returned_evidences = [
+                evidence for evidence in returned_evidences
+                if evidence.get("frame_id") is None or evidence["frame_id"] in available_frames
+            ]
         provenance, threat_ids_by_path = self._context_snapshot_provenance(context_data) if returned_evidences else ({}, {})
 
         # Reasoning stays outside the lifecycle lock. Only final persistence is
@@ -418,6 +460,7 @@ class QAService:
                         detected_label=detected_label,
                         confidence=confidence,
                         source_video_id=ev.get("source_video_id"),
+                        **self._evidence_time(ev.get("source_video_id"), start_ts),
                     )
                 )
 
@@ -432,6 +475,36 @@ class QAService:
             created_at="vừa xong",
             evidences=saved_evidences,
         )
+
+    def _evidence_time(self, source_id: str | None, seconds: float) -> dict:
+        metadata = source_metadata(self.connection, source_id)
+        return {
+            "occurred_at": event_time(metadata, seconds),
+            "camera_name": metadata.get("camera_name"),
+            "camera_location": metadata.get("camera_location"),
+        }
+
+    def _attach_source_times(self, context: dict) -> None:
+        sources: dict[str, dict] = {}
+        for key in ("entities", "threats", "security_events", "alerts", "detection_logs"):
+            for row in context.get(key, []):
+                source = row.get("session_or_video_id")
+                if not source or row.get("occurred_at"):
+                    continue
+                if source not in sources:
+                    sources[source] = source_metadata(self.connection, source)
+                metadata = sources[source]
+                row.update(metadata)
+                if key in ("threats", "security_events") and metadata.get("uploaded_at"):
+                    row["verification_status"] = "needs_review"
+                seconds = row.get("start_timestamp", row.get("timestamp_seconds"))
+                recorded_at = row.get("created_at") or row.get("detected_at")
+                row["occurred_at"] = (
+                    event_time({"uploaded_at": recorded_at}, None)
+                    if recorded_at else event_time(metadata, seconds)
+                )
+                if row.get("end_timestamp") is not None and not metadata.get("uploaded_at"):
+                    row["ended_at"] = event_time(metadata, row["end_timestamp"])
 
     def _canonical_snapshot_path(self, stored_path: str) -> Path | None:
         """Resolve an untrusted snapshot reference without failing unrelated work."""
@@ -506,7 +579,14 @@ class QAService:
                 (request.session_or_video_ids or [])
                 + ([request.session_or_video_id] if request.session_or_video_id else [])
             ))
-            if allowed_sources:
+            if request.camera_history:
+                conditions.append("session_or_video_id GLOB 'live_session_[0-9]*' AND camera_id IS NOT NULL")
+            elif request.all_conversation_uploads:
+                conditions.append("""session_or_video_id IN (
+                    SELECT video_id FROM qa_uploaded_videos WHERE conversation_id = ?
+                )""")
+                parameters.append(request.conversation_id)
+            elif allowed_sources:
                 conditions.append(
                     f"session_or_video_id IN ({','.join('?' for _ in allowed_sources)})"
                 )
@@ -568,6 +648,8 @@ class QAService:
                     "snapshot_path": serialize_storage_path(path),
                     "source_video_id": current_sources.get(owner),
                 }
+            elif evidence.get("frame_id") in current_sources:
+                evidence = {**evidence, "source_video_id": current_sources[evidence["frame_id"]]}
             # Textual/time-range evidence without an image or frame is valid too.
             valid.append(evidence)
         return valid
@@ -591,6 +673,9 @@ class QAService:
         self,
         camera_id: int | None,
         session_or_video_id: str | None,
+        *,
+        upload_conversation_id: int | None = None,
+        question: str | None = None,
     ) -> dict[str, Any]:
         """Collect entities, threats, logs, and member names for the LLM prompt context."""
         query_parts = []
@@ -602,6 +687,11 @@ class QAService:
         if session_or_video_id is not None:
             query_parts.append("vf.session_or_video_id = ?")
             params.append(session_or_video_id)
+        if upload_conversation_id is not None:
+            query_parts.append("""vf.session_or_video_id IN (
+                SELECT video_id FROM qa_uploaded_videos WHERE conversation_id = ?
+            )""")
+            params.append(upload_conversation_id)
 
         where_clause = f"WHERE {' AND '.join(query_parts)}" if query_parts else ""
         context_order = (
@@ -610,6 +700,13 @@ class QAService:
             and session_or_video_id.startswith("live_session_")
             else "ASC"
         )
+        entity_rank = threat_rank = event_rank = ""
+        if question:
+            register_question_relevance(self.connection, question)
+            entity_rank = """qa_history_relevance(p.name, de.label, de.action_label,
+                COALESCE(de.observed_accessories_json, de.accessories_json)) DESC,"""
+            threat_rank = "qa_history_relevance(dt.threat_type, dt.description_en) DESC,"
+            event_rank = "qa_history_relevance(se.event_type, se.object_labels_json) DESC,"
 
         # Lấy frames & entities
         entity_sql = f"""
@@ -619,14 +716,16 @@ class QAService:
                 vf.person_count, vf.scene_caption_en,
                 de.track_id, de.member_id,
                 de.label, de.entity_type, de.clothing_top_color, de.clothing_bottom_color,
-                de.accessories_json, de.movement_direction, de.action_label, de.bbox_json,
+                COALESCE(de.observed_accessories_json, de.accessories_json) AS accessories_json,
+                de.observed_accessories_json IS NOT NULL AS accessories_observed_at_frame,
+                de.movement_direction, de.action_label, de.bbox_json,
                 de.confidence,
                 p.name as member_name
             FROM video_frames vf
             LEFT JOIN detected_entities de ON vf.id = de.frame_id
             LEFT JOIN people p ON de.member_id = p.id
             {where_clause}
-            ORDER BY vf.timestamp_seconds {context_order}
+            ORDER BY {entity_rank} vf.timestamp_seconds {context_order}
             LIMIT 200
         """
         entities = self.connection.execute(entity_sql, params).fetchall()
@@ -641,7 +740,7 @@ class QAService:
             FROM danger_threats dt
             JOIN video_frames vf ON dt.frame_id = vf.id
             {where_clause}
-            ORDER BY vf.timestamp_seconds {context_order}
+            ORDER BY {threat_rank} vf.timestamp_seconds {context_order}
             LIMIT 50
         """
         threats = self.connection.execute(threat_sql, params).fetchall()
@@ -654,6 +753,11 @@ class QAService:
         if session_or_video_id is not None:
             event_conditions.append("se.session_or_video_id = ?")
             event_params.append(session_or_video_id)
+        if upload_conversation_id is not None:
+            event_conditions.append("""se.session_or_video_id IN (
+                SELECT video_id FROM qa_uploaded_videos WHERE conversation_id = ?
+            )""")
+            event_params.append(upload_conversation_id)
         event_where = (
             f"WHERE {' AND '.join(event_conditions)}"
             if event_conditions
@@ -669,7 +773,7 @@ class QAService:
                    se.status
             FROM security_events se
             {event_where}
-            ORDER BY se.start_timestamp {context_order}
+            ORDER BY {event_rank} se.start_timestamp {context_order}
             LIMIT 50
             """,
             event_params,
@@ -691,7 +795,7 @@ class QAService:
                 alert_params.append(live_session_id)
         # Uploaded Video Q&A events are represented by security_events and
         # danger_threats. Live alerts have no uploaded-video source key.
-        if session_or_video_id is not None and camera_id is None:
+        if upload_conversation_id is not None or (session_or_video_id is not None and camera_id is None):
             alerts = []
         else:
             alert_where = (
@@ -701,7 +805,8 @@ class QAService:
             )
             alerts = self.connection.execute(
                 f"""
-            SELECT a.alert_type, a.message, a.confidence, a.created_at, p.name as member_name
+            SELECT a.alert_type, a.message, a.confidence, a.created_at,
+                   'live_session_' || a.session_id AS session_or_video_id, p.name as member_name
             FROM alerts a
             LEFT JOIN people p ON a.member_id = p.id
             {alert_where}
@@ -716,6 +821,7 @@ class QAService:
         try:
             track_sql = f"""
                 SELECT 
+                    vf.session_or_video_id,
                     de.track_id,
                     de.member_id,
                     p.name as member_name,
@@ -727,17 +833,17 @@ class QAService:
                 FROM detected_entities de
                 JOIN video_frames vf ON de.frame_id = vf.id
                 LEFT JOIN people p ON de.member_id = p.id
-                {where_clause} AND de.entity_type = 'person'
-                GROUP BY de.track_id
+                {where_clause or "WHERE 1 = 1"} AND de.entity_type = 'person'
+                GROUP BY vf.session_or_video_id, de.track_id
                 ORDER BY de.track_id
             """
             track_rows = self.connection.execute(track_sql, params).fetchall()
             acc_rows = self.connection.execute(
                 f"""
-                SELECT DISTINCT de.track_id, de.accessories_json
+                SELECT DISTINCT vf.session_or_video_id, de.track_id, de.accessories_json
                 FROM detected_entities de
                 JOIN video_frames vf ON de.frame_id = vf.id
-                {where_clause} AND de.entity_type = 'person' AND de.accessories_json IS NOT NULL
+                {where_clause or "WHERE 1 = 1"} AND de.entity_type = 'person' AND de.accessories_json IS NOT NULL
                 """,
                 params,
             ).fetchall()
@@ -748,16 +854,19 @@ class QAService:
                     if isinstance(parsed, list):
                         for item in parsed:
                             if isinstance(item, dict) and "label" in item:
-                                acc_by_track.setdefault(ar["track_id"], set()).add(item["label"])
+                                key = (ar["session_or_video_id"], ar["track_id"])
+                                acc_by_track.setdefault(key, set()).add(item["label"])
                 except Exception:
                     pass
 
             for r in track_rows:
                 t_id = r["track_id"]
                 m_name = r["member_name"]
-                acc_labels = sorted(acc_by_track.get(t_id, set()))
+                source = r["session_or_video_id"]
+                acc_labels = sorted(acc_by_track.get((source, t_id), set()))
                 people_summary.append({
                     "track_id": t_id,
+                    "session_or_video_id": source,
                     "identity_name": m_name if m_name else "Người chưa xác định danh tính (Unknown)",
                     "member_name": m_name,
                     "is_registered_member": bool(m_name),
@@ -791,13 +900,29 @@ class QAService:
             "tracked_people": people_summary,
         }
 
-        return {
+        context = {
             "entities": [dict(r) for r in entities],
             "threats": [dict(r) for r in threats],
             "security_events": [dict(r) for r in security_events],
             "alerts": [dict(r) for r in alerts],
             "video_people_summary": video_people_summary,
         }
+        if upload_conversation_id is not None:
+            sources = self.connection.execute(
+                """SELECT video_id, filename, status, created_at AS uploaded_at,
+                          indexed_frames, COUNT(*) OVER () AS upload_count
+                   FROM qa_uploaded_videos
+                   WHERE conversation_id = ?
+                   ORDER BY created_at DESC, id DESC
+                   LIMIT 200""",
+                (upload_conversation_id,),
+            ).fetchall()
+            context["upload_count"] = int(sources[0]["upload_count"]) if sources else 0
+            context["uploads"] = [
+                {key: row[key] for key in row.keys() if key != "upload_count"}
+                for row in sources
+            ]
+        return context
 
     def _reason_with_gemini(
         self,
@@ -813,6 +938,8 @@ class QAService:
         elif re.search(r"\b(?:what|why|which|how many|who|summari[sz]e|describe)\b", question):
             response_language = "en"
         if not self.api_key:
+            if self._use_incident_fallback(question, context_data):
+                return camera_history_fallback(user_question, context_data, response_language)
             if response_language == "vi":
                 return self._fallback_heuristic_qa(user_question, context_data)
             return self._fallback_heuristic_qa(
@@ -850,8 +977,30 @@ TASKS:
 7. For clothing questions, distinguish clothing_top_color (áo) from clothing_bottom_color (quần).
 8. For people counts, use the indexed observations and separate simultaneous detections from track totals. Tracks are not verified unique people. If the question includes a clothing color, count only observations matching the requested color and garment. Explain sampling limits briefly.
 9. For identity questions, use member_name only when it belongs to the relevant track and explain uncertainty briefly. Mention attributes only if relevant to the question.
-10. Only claim that a person wears or carries an accessory when that label appears in the person's accessories_json or video_people_summary accessories. Include the person's snapshot, timestamp, bounding box, and the accessory confidence.
+10. Use accessories_json to identify worn or carried items. Only attach a specific frame,
+    snapshot, timestamp, bounding box, or confidence for an accessory if
+    accessories_observed_at_frame is true on that frame. Older records and
+    video_people_summary may only establish that the item was recorded somewhere on the track.
 11. Prefer security_events over frame-level threats. Treat each security event as one deduplicated incident and use its start_timestamp and end_timestamp.
+12. Report occurred_at for each requested incident or sighting, including its timezone.
+    For uploads, occurred_at is the upload time. Clip offsets only locate the evidence.
+    For camera records, include the camera name and location when present.
+13. Treat track_id as local to session_or_video_id. Match a named person across sessions
+    by member_id, and only attribute accessories found on the relevant observation.
+14. Camera history includes indexed observations, events, alerts, and recognition logs.
+    Use security_event_totals for counts of persisted security events within the requested scope,
+    when present and complete. Otherwise, do not extrapolate totals from a bounded result list.
+    When retrieval_limits_reached is set, do not claim exhaustive coverage for those record types.
+    Missing observations do not establish that a person or event was absent.
+15. For an all-uploads question, uploads lists files in the selected conversation and
+    their indexing status. Search results are bounded. Mention files with no usable
+    indexed observations as gaps in coverage, and do not infer their contents from filenames.
+16. Incident labels are automated observations unless there is an explicit human-confirmed
+    verification status. Use qualified wording and distinguish handling an object from theft
+    and seeing a firearm from discharge. Do not say an incident was confirmed by a model.
+    For saved Surveillance uploads, give the source filename, upload time, and clip offset.
+    Their recordings remain temporary, so do not create snapshot evidence for those records.
+    Use upload_review_coverage to explain when action recognition did not run.
 
 OUTPUT FORMAT: You MUST return ONLY a valid JSON object with NO markdown ticks, following this exact schema:
 {{
@@ -929,12 +1078,29 @@ OUTPUT FORMAT: You MUST return ONLY a valid JSON object with NO markdown ticks, 
         logger.warning(
             "All configured Gemini models failed. Falling back to heuristic reasoning."
         )
+        if self._use_incident_fallback(question, context_data):
+            return camera_history_fallback(user_question, context_data, response_language)
         if response_language == "vi":
             return self._fallback_heuristic_qa(user_question, context_data)
         return self._fallback_heuristic_qa(
             user_question,
             context_data,
             response_language=response_language,
+        )
+
+    @staticmethod
+    def _use_incident_fallback(question: str, context: dict) -> bool:
+        if context.get("camera_history") or context.get("surveillance_upload_history"):
+            return True
+        if not re.search(
+            r"\b(?:when|what time|shoot\w*|fight\w*|theft|robbery|violence|incident\w*|"
+            r"lúc nào|mấy giờ|khi nào|thời gian|bắn súng|đánh nhau|bạo lực|cướp|trộm)\b",
+            question,
+        ):
+            return False
+        return any(
+            row.get("occurred_at") for key in ("security_events", "alerts", "threats")
+            for row in context.get(key, [])
         )
 
     def _fallback_heuristic_qa(
@@ -1798,6 +1964,19 @@ OUTPUT FORMAT: You MUST return ONLY a valid JSON object with NO markdown ticks, 
                 person, accessory = person_accessory_match
                 raw_label = str(accessory.get("label", "accessory")).lower()
                 vn_label = label_map.get(raw_label, raw_label)
+                is_object_action = any(
+                    keyword in q_lower for keyword in ["lấy", "trộm"]
+                )
+                if not is_object_action and person.get("accessories_observed_at_frame") == 0:
+                    return {
+                        "translated_query_en": user_question,
+                        "question_type": QAQuestionType.ATTRIBUTE,
+                        "response_vi": (
+                            f"Dữ liệu theo dõi đã ghi nhận {vn_label}. "
+                            "Dữ liệu cũ không có thời điểm ghi nhận phụ kiện."
+                        ),
+                        "evidences": [],
+                    }
                 ts = float(person.get("timestamp_seconds", 0.0))
                 member = person.get("member_name")
                 who = member or "một người"
@@ -1808,9 +1987,6 @@ OUTPUT FORMAT: You MUST return ONLY a valid JSON object with NO markdown ticks, 
                     else ""
                 )
                 confidence = accessory.get("confidence")
-                is_object_action = any(
-                    keyword in q_lower for keyword in ["lấy", "trộm"]
-                )
                 action_vi = (
                     f"lấy/tương tác với {vn_label}"
                     if is_object_action

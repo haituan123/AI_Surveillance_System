@@ -233,7 +233,7 @@ def get_video_content(
             "Accept-Ranges": "bytes",
             "Content-Length": str(file_size),
             "Content-Type": media_type,
-            "Cache-Control": "public, max-age=3600",
+            "Cache-Control": "private, no-store",
         }
         return StreamingResponse(iter_full(), status_code=status.HTTP_200_OK, headers=headers)
 
@@ -285,7 +285,7 @@ def get_video_content(
         "Accept-Ranges": "bytes",
         "Content-Length": str(content_length),
         "Content-Type": media_type,
-        "Cache-Control": "public, max-age=3600",
+        "Cache-Control": "private, no-store",
     }
     return StreamingResponse(iter_range(), status_code=status.HTTP_206_PARTIAL_CONTENT, headers=headers)
 

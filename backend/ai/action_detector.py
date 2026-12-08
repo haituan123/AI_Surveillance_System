@@ -173,7 +173,12 @@ class ActionVerifier:
             top_prob, top_idx = torch.max(probs, dim=-1)
             pred_conf = float(top_prob.item())
             label = self._model.config.id2label.get(int(top_idx.item()), "action").lower()
+        return self._classify_model_label(label, pred_conf, interaction_box, suspected_action)
 
+    def _classify_model_label(
+        self, label: str, pred_conf: float, interaction_box: BoundingBox | None,
+        suspected_action: str | None,
+    ) -> ActionResult:
         is_shooting = any(w in label for w in ["shoot", "gunshot", "firing", "shooting gun", "aiming gun"])
         is_violent = any(w in label for w in ["fight", "punch", "kick", "slap", "wrestle", "brawl"])
         is_theft = any(w in label for w in ["grab", "snatch", "steal", "running", "chase"])

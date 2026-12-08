@@ -346,13 +346,11 @@ class AppTranslator {
     'Chưa cấu hình camera trực tiếp': 'No live camera configured',
     'Thêm camera trong trang Giám sát rồi quay lại đây.':
         'Add a camera on the Surveillance page, then return here.',
-    'Bắt đầu livestream để đặt câu hỏi về hình ảnh trực tiếp.':
-        'Start the livestream to ask questions about the live feed.',
+    'Bạn có thể hỏi về lịch sử camera khi livestream đang dừng.':
+        'You can ask about camera history while the livestream is stopped.',
     'Bắt đầu livestream': 'Start livestream',
     'Đang khởi động...': 'Starting...',
     'Làm mới trạng thái': 'Refresh status',
-    'Khởi động livestream trước khi đặt câu hỏi.':
-        'Start the livestream before asking a question.',
     'Đã bắt đầu livestream ': 'Started livestream ',
     'Không thể bắt đầu livestream: ': 'Could not start livestream: ',
     'Chọn nguồn dữ liệu': 'Choose a data source',
@@ -378,7 +376,6 @@ class AppTranslator {
     'Kết quả trên ': 'Results across ',
     'Kết quả theo từng video:': 'Results by video:',
     'Mở video tại ': 'Open video at ',
-    'Phạm vi: ': 'Scope: ',
     'Đặt câu hỏi về video đã chọn...':
         'Ask a question about the selected videos...',
     'Không thể phát video này': 'This video cannot be played',
@@ -396,6 +393,21 @@ class AppTranslator {
     'Tất cả Camera & Video': 'All cameras & videos',
     'Webcam Live Stream': 'Live webcam stream',
     'Lịch sử phiên hỏi đáp': 'Conversation history',
+    'Lịch sử tất cả camera': 'All camera history',
+    'Lịch sử camera': 'Camera history',
+    'Camera trực tiếp': 'Live camera',
+    'Hãy chọn Lịch sử camera hoặc cấu hình webcam.':
+        'Choose Camera history or configure a webcam.',
+    'Video đã tải lên': 'Uploaded videos',
+    'Tất cả video': 'All videos',
+    'Tất cả camera': 'All cameras',
+    'Chọn mục để hỏi': 'Choose what to ask about',
+    'Đặt câu hỏi…': 'Ask a question…',
+    'Đang phát': 'Live',
+    'Ghi chú giám sát đã lưu': 'Saved review notes',
+    'Hỏi về sự kiện, cảnh báo và lượt xuất hiện đã lưu.':
+        'Ask about recorded events, alerts, and sightings.',
+    'Không tải được ảnh bằng chứng': 'Could not load the evidence image',
     'Làm mới': 'Refresh',
     'Chưa có phiên hỏi đáp nào': 'No conversations yet',
     'Không rõ ngày': 'Unknown date',
