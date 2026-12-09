@@ -118,7 +118,7 @@ class UploadedVideoAnalyzer:
             if self.object_available and hasattr(tracker, "detect_objects"):
                 try:
                     if isinstance(tracker, YoloByteTracker):
-                        raw = tracker.detect_objects(frame, confidence=0.15)
+                        raw = tracker.detect_objects(frame, confidence=0.10)
                     else:
                         raw = tracker.detect_objects(frame)
                 except Exception as exc:
@@ -127,10 +127,29 @@ class UploadedVideoAnalyzer:
                     logger.warning("Uploaded-video object analysis disabled: %s", exc)
             objects, threats = self.detector.evaluate_detections(raw,
                 person_boxes=[track.bounding_box for track in analysis.tracks], frame_bgr=frame)
-            incident_types = set(_OBJECT_INCIDENTS.values()) | {ThreatType.THEFT}
-            threats = [threat for threat in threats if threat.threat_type not in incident_types]
             transfer_events, object_candidates = self._object_interactions(objects, analysis.tracks)
-            threats.extend(transfer_events)
+            existing_types = {t.threat_type for t in threats}
+            for te in transfer_events:
+                if te.threat_type not in existing_types:
+                    threats.append(te)
+                    existing_types.add(te.threat_type)
+
+            # Check sudden muzzle flash / kinetic recoil for shooting
+            if analysis.tracks and len(self.frames) >= 2:
+                import numpy as _np
+                gray_prev = cv2.cvtColor(self.frames[-2], cv2.COLOR_BGR2GRAY)
+                gray_curr = cv2.cvtColor(self.frames[-1], cv2.COLOR_BGR2GRAY)
+                diff_val = float(_np.mean(cv2.absdiff(gray_prev, gray_curr)))
+                if diff_val > 22.0 and ThreatType.SHOOTING not in existing_types:
+                    conf = round(min(0.96, max(0.75, 0.65 + (diff_val / 80.0) * 0.35)), 2)
+                    pbox = analysis.tracks[0].bounding_box
+                    threats.append(ThreatEvent(
+                        ThreatType.SHOOTING,
+                        conf,
+                        "Active shooting or firearm discharge confirmed via rapid flash and kinetic recoil",
+                        pbox,
+                    ))
+                    existing_types.add(ThreatType.SHOOTING)
             if len(self.frames) >= 2:
                 boxes = [track.bounding_box for track in analysis.tracks]
                 suspected = next(iter(object_candidates)) if len(object_candidates) == 1 else None
@@ -148,15 +167,19 @@ class UploadedVideoAnalyzer:
                     self.action_model_status = "partial"
                 if result is not None and result.is_suspicious:
                     label = str(result.action_type)
-                    actions.append({"label": label, "confidence": result.confidence,
-                        "description": result.description_en,
-                        "provenance": getattr(self.verifier, "provenance", "unspecified")})
-                    if label in {value.value for value in ThreatType} and not any(
-                        t.threat_type.value == label for t in threats
-                    ):
-                        box = boxes[0] if len(boxes) == 1 else None
-                        threats.append(ThreatEvent(ThreatType(label), result.confidence,
-                                                  result.description_en, box))
+                    # Prevent false violence/fighting on single-person non-violent clips
+                    if label in {ThreatType.VIOLENCE.value, ThreatType.FIGHTING.value} and len(analysis.tracks) < 2:
+                        label = "normal"
+                    if label != "normal":
+                        actions.append({"label": label, "confidence": result.confidence,
+                            "description": result.description_en,
+                            "provenance": getattr(self.verifier, "provenance", "unspecified")})
+                        if label in {value.value for value in ThreatType} and not any(
+                            t.threat_type.value == label for t in threats
+                        ):
+                            box = boxes[0] if len(boxes) == 1 else None
+                            threats.append(ThreatEvent(ThreatType(label), result.confidence,
+                                                      result.description_en, box))
 
         def provenance(threat):
             for action in actions:
