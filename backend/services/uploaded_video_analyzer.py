@@ -11,7 +11,7 @@ from backend.ai.action_detector import ActionResult, ActionVerifier
 from backend.ai.attribute_extractor import AttributeExtractor
 from backend.ai.person_tracker import YoloByteTracker
 from backend.ai.threat_detector import ThreatAndObjectDetector, ThreatEvent
-from backend.app.config import UPLOAD_VIDEO_ACTION_MODEL
+# from backend.app.config import UPLOAD_VIDEO_ACTION_MODEL
 from backend.app.models import ThreatType
 from backend.app.schemas import VideoAnalysisSample
 
