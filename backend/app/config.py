@@ -160,11 +160,7 @@ VIDEO_QA_ANALYSIS_FPS = _float_setting(
     8.0,
 )
 UPLOAD_VIDEO_ANALYSIS_FPS = _float_setting("UPLOAD_VIDEO_ANALYSIS_FPS", 8.0)
-UPLOAD_VIDEO_HEAVY_FPS = _float_setting("UPLOAD_VIDEO_HEAVY_FPS", 2.0)
-UPLOAD_VIDEO_ACTION_MODEL = (
-    str(_path_setting("UPLOAD_VIDEO_ACTION_MODEL", MODELS_DIR))
-    if os.getenv("UPLOAD_VIDEO_ACTION_MODEL", "").strip() else ""
-)
+UPLOAD_VIDEO_HEAVY_FPS = _float_setting("UPLOAD_VIDEO_HEAVY_FPS", 8.0)
 LIVE_QA_ANALYSIS_FPS = _float_setting(
     "LIVE_QA_ANALYSIS_FPS",
     2.0,

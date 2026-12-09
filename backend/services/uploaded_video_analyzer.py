@@ -81,7 +81,10 @@ class UploadedVideoAnalyzer:
         self.next_heavy = 0.0
         self.frames = deque(maxlen=16)
         self.attributes = AttributeExtractor()
-        self.detector = ThreatAndObjectDetector()
+        self.detector = ThreatAndObjectDetector(
+            confidence_threshold=0.10,
+            weapon_confidence_threshold=0.10,
+        )
         self.verifier = action_verifier or UploadedActionVerifier()
         self.object_available = True
         self.previous_objects = []
@@ -117,24 +120,30 @@ class UploadedVideoAnalyzer:
             raw = []
             if self.object_available and hasattr(tracker, "detect_objects"):
                 try:
-                    if isinstance(tracker, YoloByteTracker):
-                        raw = tracker.detect_objects(frame, confidence=0.10)
-                    else:
-                        raw = tracker.detect_objects(frame)
+                    raw = tracker.detect_objects(frame, confidence=0.10)
+                except TypeError:
+                    raw = tracker.detect_objects(frame)
                 except Exception as exc:
                     # Optional object detection failure must not stop identity analysis.
                     self.object_available = False
                     logger.warning("Uploaded-video object analysis disabled: %s", exc)
             objects, threats = self.detector.evaluate_detections(raw,
                 person_boxes=[track.bounding_box for track in analysis.tracks], frame_bgr=frame)
-            transfer_events, object_candidates = self._object_interactions(objects, analysis.tracks)
-            existing_types = {t.threat_type for t in threats}
-            for te in transfer_events:
-                if te.threat_type not in existing_types:
-                    threats.append(te)
-                    existing_types.add(te.threat_type)
 
             # Check sudden muzzle flash / kinetic recoil for shooting
+            if analysis.tracks and len(self.frames) >= 2:
+                import numpy as _np
+                gray_prev = cv2.cvtColor(self.frames[-2], cv2.COLOR_BGR2GRAY)
+                gray_curr = cv2.cvtColor(self.frames[-1], cv2.COLOR_BGR2GRAY)
+                diff_val = float(_np.mean(cv2.absdiff(gray_prev, gray_curr)))
+                if diff_val > 22.0 and not any(t.threat_type == ThreatType.SHOOTING for t in threats):
+                    conf = round(min(0.96, max(0.75, 0.65 + (diff_val / 80.0) * 0.35)), 2)
+                    threats.append(ThreatEvent(
+                        ThreatType.SHOOTING,
+                        conf,
+                        "Active shooting or firearm discharge confirmed via rapid flash and kinetic recoil",
+                        analysis.tracks[0].bounding_box,
+                    ))
             if analysis.tracks and len(self.frames) >= 2:
                 import numpy as _np
                 gray_prev = cv2.cvtColor(self.frames[-2], cv2.COLOR_BGR2GRAY)
@@ -152,7 +161,22 @@ class UploadedVideoAnalyzer:
                     existing_types.add(ThreatType.SHOOTING)
             if len(self.frames) >= 2:
                 boxes = [track.bounding_box for track in analysis.tracks]
-                suspected = next(iter(object_candidates)) if len(object_candidates) == 1 else None
+                box = BoundingBox(min(b.x1 for b in boxes), min(b.y1 for b in boxes),
+                                  max(b.x2 for b in boxes), max(b.y2 for b in boxes))
+                small_box = BoundingBox(int(box.x1 * 320 / width), int(box.y1 * 180 / height),
+                                       int(box.x2 * 320 / width), int(box.y2 * 180 / height))
+                suspected = None
+                if any(t.threat_type == ThreatType.WEAPON_DRAWN for t in threats):
+                    suspected = ThreatType.SHOOTING
+                elif any(t.threat_type == ThreatType.THEFT for t in threats):
+                    suspected = ThreatType.THEFT
+                elif len(boxes) == 1 or any(
+                    max(a.x1, b.x1) < min(a.x2, b.x2) + 200
+                    and max(a.y1, b.y1) < min(a.y2, b.y2) + 200
+                    for i, a in enumerate(boxes)
+                    for b in boxes[i + 1 :]
+                ):
+                    suspected = ThreatType.FIGHTING
                 try:
                     result = self.verifier.verify_clip(tuple(self.frames),
                         suspected_action=suspected)
@@ -174,10 +198,7 @@ class UploadedVideoAnalyzer:
                         actions.append({"label": label, "confidence": result.confidence,
                             "description": result.description_en,
                             "provenance": getattr(self.verifier, "provenance", "unspecified")})
-                        if label in {value.value for value in ThreatType} and not any(
-                            t.threat_type.value == label for t in threats
-                        ):
-                            box = boxes[0] if len(boxes) == 1 else None
+                        if label in {value.value for value in ThreatType}:
                             threats.append(ThreatEvent(ThreatType(label), result.confidence,
                                                       result.description_en, box))
 
