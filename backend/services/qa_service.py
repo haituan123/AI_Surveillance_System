@@ -6,6 +6,7 @@ import shutil
 import sqlite3
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -285,7 +286,7 @@ class QAService:
             ]
             context_data = {
                 key: [row for context in contexts for row in context.get(key, [])]
-                for key in ("entities", "threats", "security_events", "alerts")
+                for key in ("entities", "threats", "security_events", "alerts", "detection_logs")
             }
             merged_tracked = []
             merged_known_members = []
@@ -303,6 +304,8 @@ class QAService:
                 "known_members": merged_known_members,
                 "tracked_people": merged_tracked,
             }
+            context_data["current_local_time"] = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+            context_data["registered_members"] = contexts[0].get("registered_members", []) if contexts else []
         else:
             context_data = self._gather_surveillance_context(
                 camera_id=request.camera_id,
@@ -326,7 +329,29 @@ class QAService:
             response_language=request.response_language,
         )
 
-        returned_evidences = qa_result.get("evidences", [])
+        returned_evidences = list(qa_result.get("evidences", []))
+        q_lower = request.question.lower()
+        if any(w in q_lower for w in ["ảnh", "hình", "photo", "image", "picture"]):
+            for rm in context_data.get("registered_members", []):
+                rm_name = str(rm.get("name") or "")
+                rm_img = str(rm.get("image_path") or "")
+                if rm_name and rm_img and rm_name.lower() in q_lower:
+                    if not any(
+                        "known_faces" in str(ev.get("snapshot_path") or "").replace("\\", "/")
+                        for ev in returned_evidences if isinstance(ev, dict)
+                    ):
+                        returned_evidences.append({
+                            "frame_id": None,
+                            "start_timestamp": 0.0,
+                            "end_timestamp": 0.0,
+                            "snapshot_path": rm_img,
+                            "highlight_bbox": None,
+                            "explanation_vi": f"Ảnh hồ sơ đã đăng ký của {rm_name}",
+                            "event_type": "identity_profile",
+                            "detected_label": rm_name,
+                            "confidence": 1.0,
+                        })
+                    break
         provenance, threat_ids_by_path = self._context_snapshot_provenance(context_data) if returned_evidences else ({}, {})
 
         # Reasoning stays outside the lifecycle lock. Only final persistence is
@@ -490,8 +515,10 @@ class QAService:
             path = self._canonical_snapshot_path(snapshot) if snapshot else None
             if snapshot and path is None:
                 continue
+            is_known_face = bool(snapshot and "known_faces" in str(snapshot).replace("\\", "/"))
+            is_live_stream_snap = bool(snapshot and "video_streams" in str(snapshot).replace("\\", "/"))
             origins = {frame_id} if frame_id is not None else provenance.get(path, set())
-            if snapshot and not origins:
+            if snapshot and not origins and not is_known_face and not is_live_stream_snap:
                 continue
             candidates.append((evidence, path, origins))
             frame_ids.update(origins)
@@ -502,15 +529,20 @@ class QAService:
         if frame_ids:
             parameters = list(frame_ids)
             conditions = [f"id IN ({','.join('?' for _ in parameters)})"]
-            allowed_sources = list(dict.fromkeys(
+            raw_sources = list(dict.fromkeys(
                 (request.session_or_video_ids or [])
                 + ([request.session_or_video_id] if request.session_or_video_id else [])
             ))
+            allowed_sources = [s for s in raw_sources if s not in ("all_cameras", "all_uploaded")]
             if allowed_sources:
                 conditions.append(
                     f"session_or_video_id IN ({','.join('?' for _ in allowed_sources)})"
                 )
                 parameters.extend(allowed_sources)
+            elif "all_cameras" in raw_sources:
+                conditions.append("(session_or_video_id LIKE 'live_session_%' OR camera_id IS NOT NULL)")
+            elif "all_uploaded" in raw_sources:
+                conditions.append("session_or_video_id LIKE 'qa_upload_%'")
             if request.camera_id is not None:
                 conditions.append("camera_id = ?")
                 parameters.append(request.camera_id)
@@ -548,6 +580,20 @@ class QAService:
 
         valid = []
         for evidence, path, origins in candidates:
+            is_known_face = path is not None and "known_faces" in str(path).replace("\\", "/")
+            is_live_stream_snap = path is not None and not origins and "video_streams" in str(path).replace("\\", "/")
+            if is_known_face or is_live_stream_snap:
+                try:
+                    if not path.is_file():
+                        continue
+                except (OSError, ValueError):
+                    continue
+                valid.append({
+                    **evidence,
+                    "frame_id": None,
+                    "snapshot_path": serialize_storage_path(path),
+                })
+                continue
             if origins and not any(frame_id in current_frames for frame_id in origins):
                 continue
             if path is not None:
@@ -587,6 +633,25 @@ class QAService:
             ],
         )
 
+    @staticmethod
+    def _compute_wall_clock_time(
+        base_iso: str | None,
+        offset_seconds: float | None = 0.0,
+    ) -> str | None:
+        if not base_iso:
+            return None
+        try:
+            raw = str(base_iso).strip()
+            if raw.endswith("Z"):
+                raw = raw[:-1] + "+00:00"
+            dt = datetime.fromisoformat(raw)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            dt_local = dt.astimezone() + timedelta(seconds=float(offset_seconds or 0.0))
+            return dt_local.strftime("%Y-%m-%d %H:%M:%S")
+        except Exception:
+            return str(base_iso)
+
     def _gather_surveillance_context(
         self,
         camera_id: int | None,
@@ -599,59 +664,91 @@ class QAService:
         if camera_id is not None:
             query_parts.append("vf.camera_id = ?")
             params.append(camera_id)
-        if session_or_video_id is not None:
+        if session_or_video_id == "all_cameras":
+            query_parts.append("(vf.session_or_video_id LIKE 'live_session_%' OR vf.camera_id IS NOT NULL)")
+        elif session_or_video_id == "all_uploaded":
+            query_parts.append("vf.session_or_video_id LIKE 'qa_upload_%'")
+        elif session_or_video_id is not None:
             query_parts.append("vf.session_or_video_id = ?")
             params.append(session_or_video_id)
 
         where_clause = f"WHERE {' AND '.join(query_parts)}" if query_parts else ""
         context_order = (
             "DESC"
-            if session_or_video_id
-            and session_or_video_id.startswith("live_session_")
+            if session_or_video_id == "all_cameras"
+            or (session_or_video_id and session_or_video_id.startswith("live_session_"))
             else "ASC"
         )
 
         # Lấy frames & entities
         entity_sql = f"""
             SELECT 
-                vf.id as frame_id, vf.session_or_video_id,
+                vf.id as frame_id, vf.session_or_video_id, vf.camera_id,
                 vf.timestamp_seconds, vf.frame_number, vf.frame_path,
-                vf.person_count, vf.scene_caption_en,
+                vf.person_count, vf.scene_caption_en, vf.created_at as frame_created_at,
                 de.track_id, de.member_id,
                 de.label, de.entity_type, de.clothing_top_color, de.clothing_bottom_color,
                 de.accessories_json, de.movement_direction, de.action_label, de.bbox_json,
                 de.confidence,
-                p.name as member_name
+                p.name as member_name,
+                c.name as camera_name, c.location as camera_location,
+                qv.created_at as video_uploaded_at, qv.filename as video_filename,
+                ss.started_at as session_started_at
             FROM video_frames vf
             LEFT JOIN detected_entities de ON vf.id = de.frame_id
             LEFT JOIN people p ON de.member_id = p.id
+            LEFT JOIN cameras c ON vf.camera_id = c.id
+            LEFT JOIN qa_uploaded_videos qv ON vf.session_or_video_id = qv.video_id
+            LEFT JOIN surveillance_sessions ss ON vf.session_or_video_id = ('live_session_' || ss.id)
             {where_clause}
             ORDER BY vf.timestamp_seconds {context_order}
             LIMIT 200
         """
-        entities = self.connection.execute(entity_sql, params).fetchall()
+        raw_entities = self.connection.execute(entity_sql, params).fetchall()
+        entities = []
+        for r in raw_entities:
+            d = dict(r)
+            base_t = d.get("video_uploaded_at") or d.get("session_started_at") or d.get("frame_created_at")
+            d["wall_clock_time"] = self._compute_wall_clock_time(base_t, d.get("timestamp_seconds"))
+            entities.append(d)
 
         # Lấy danger threats
         threat_sql = f"""
             SELECT dt.id AS threat_id, vf.id AS frame_id,
-                   vf.session_or_video_id,
+                   vf.session_or_video_id, vf.camera_id,
                    dt.threat_type, dt.confidence, dt.snapshot_path,
                    dt.description_en, dt.bbox_json,
-                   vf.timestamp_seconds
+                   vf.timestamp_seconds, vf.created_at as frame_created_at,
+                   c.name as camera_name, c.location as camera_location,
+                   qv.created_at as video_uploaded_at,
+                   ss.started_at as session_started_at
             FROM danger_threats dt
             JOIN video_frames vf ON dt.frame_id = vf.id
+            LEFT JOIN cameras c ON vf.camera_id = c.id
+            LEFT JOIN qa_uploaded_videos qv ON vf.session_or_video_id = qv.video_id
+            LEFT JOIN surveillance_sessions ss ON vf.session_or_video_id = ('live_session_' || ss.id)
             {where_clause}
             ORDER BY vf.timestamp_seconds {context_order}
-            LIMIT 50
+            LIMIT 100
         """
-        threats = self.connection.execute(threat_sql, params).fetchall()
+        raw_threats = self.connection.execute(threat_sql, params).fetchall()
+        threats = []
+        for r in raw_threats:
+            d = dict(r)
+            base_t = d.get("video_uploaded_at") or d.get("session_started_at") or d.get("frame_created_at")
+            d["wall_clock_time"] = self._compute_wall_clock_time(base_t, d.get("timestamp_seconds"))
+            threats.append(d)
 
         event_conditions = []
         event_params: list[Any] = []
         if camera_id is not None:
             event_conditions.append("se.camera_id = ?")
             event_params.append(camera_id)
-        if session_or_video_id is not None:
+        if session_or_video_id == "all_cameras":
+            event_conditions.append("(se.session_or_video_id LIKE 'live_session_%' OR se.camera_id IS NOT NULL)")
+        elif session_or_video_id == "all_uploaded":
+            event_conditions.append("se.session_or_video_id LIKE 'qa_upload_%'")
+        elif session_or_video_id is not None:
             event_conditions.append("se.session_or_video_id = ?")
             event_params.append(session_or_video_id)
         event_where = (
@@ -659,21 +756,34 @@ class QAService:
             if event_conditions
             else ""
         )
-        security_events = self.connection.execute(
+        raw_security_events = self.connection.execute(
             f"""
             SELECT se.id, se.session_or_video_id, se.camera_id,
                    se.event_type, se.start_timestamp, se.end_timestamp,
                    se.confidence, se.primary_frame_id, se.snapshot_path,
                    se.actor_track_ids_json, se.object_labels_json,
                    se.bbox_json, se.metadata_json, se.model_version,
-                   se.status
+                   se.status, se.created_at,
+                   c.name as camera_name, c.location as camera_location,
+                   qv.created_at as video_uploaded_at, qv.filename as video_filename,
+                   ss.started_at as session_started_at
             FROM security_events se
+            LEFT JOIN cameras c ON se.camera_id = c.id
+            LEFT JOIN qa_uploaded_videos qv ON se.session_or_video_id = qv.video_id
+            LEFT JOIN surveillance_sessions ss ON se.session_or_video_id = ('live_session_' || ss.id)
             {event_where}
             ORDER BY se.start_timestamp {context_order}
-            LIMIT 50
+            LIMIT 200
             """,
             event_params,
         ).fetchall()
+        security_events = []
+        for r in raw_security_events:
+            d = dict(r)
+            base_t = d.get("video_uploaded_at") or d.get("session_started_at") or d.get("created_at")
+            d["wall_clock_time"] = self._compute_wall_clock_time(base_t, d.get("start_timestamp"))
+            d["wall_clock_end_time"] = self._compute_wall_clock_time(base_t, d.get("end_timestamp"))
+            security_events.append(d)
 
         # Lấy alerts
         alert_conditions = []
@@ -691,7 +801,15 @@ class QAService:
                 alert_params.append(live_session_id)
         # Uploaded Video Q&A events are represented by security_events and
         # danger_threats. Live alerts have no uploaded-video source key.
-        if session_or_video_id is not None and camera_id is None:
+        if (
+            session_or_video_id == "all_uploaded"
+            or (
+                session_or_video_id is not None
+                and session_or_video_id != "all_cameras"
+                and not session_or_video_id.startswith("live_session_")
+                and camera_id is None
+            )
+        ):
             alerts = []
         else:
             alert_where = (
@@ -699,17 +817,26 @@ class QAService:
                 if alert_conditions
                 else ""
             )
-            alerts = self.connection.execute(
+            raw_alerts = self.connection.execute(
                 f"""
-            SELECT a.alert_type, a.message, a.confidence, a.created_at, p.name as member_name
+            SELECT a.id, a.session_id, a.camera_id, a.alert_type, a.message,
+                   a.confidence, a.snapshot_path, a.created_at,
+                   p.name as member_name,
+                   c.name as camera_name, c.location as camera_location
             FROM alerts a
             LEFT JOIN people p ON a.member_id = p.id
+            LEFT JOIN cameras c ON a.camera_id = c.id
             {alert_where}
             ORDER BY a.created_at DESC
-            LIMIT 20
+            LIMIT 100
                 """,
                 alert_params,
             ).fetchall()
+            alerts = []
+            for r in raw_alerts:
+                d = dict(r)
+                d["wall_clock_time"] = self._compute_wall_clock_time(d.get("created_at"), 0.0)
+                alerts.append(d)
 
         # Aggregate tracking summary for all persons in this video
         people_summary = []
@@ -723,10 +850,15 @@ class QAService:
                     MIN(vf.timestamp_seconds) as first_seen_seconds,
                     MAX(vf.timestamp_seconds) as last_seen_seconds,
                     GROUP_CONCAT(DISTINCT de.clothing_top_color) as top_colors,
-                    GROUP_CONCAT(DISTINCT de.clothing_bottom_color) as bottom_colors
+                    GROUP_CONCAT(DISTINCT de.clothing_bottom_color) as bottom_colors,
+                    GROUP_CONCAT(DISTINCT de.movement_direction) as movement_directions,
+                    MAX(vf.frame_path) as sample_snapshot_path,
+                    MAX(c.name) as camera_name,
+                    MAX(c.location) as camera_location
                 FROM detected_entities de
                 JOIN video_frames vf ON de.frame_id = vf.id
                 LEFT JOIN people p ON de.member_id = p.id
+                LEFT JOIN cameras c ON vf.camera_id = c.id
                 {where_clause} AND de.entity_type = 'person'
                 GROUP BY de.track_id
                 ORDER BY de.track_id
@@ -763,6 +895,10 @@ class QAService:
                     "is_registered_member": bool(m_name),
                     "clothing_top_color": r["top_colors"] or "unknown",
                     "clothing_bottom_color": r["bottom_colors"] or "unknown",
+                    "movement_direction": r["movement_directions"] or "unknown",
+                    "sample_snapshot_path": r["sample_snapshot_path"] or "",
+                    "camera_name": r["camera_name"],
+                    "camera_location": r["camera_location"],
                     "accessories": acc_labels,
                     "first_seen_seconds": float(r["first_seen_seconds"] or 0.0),
                     "last_seen_seconds": float(r["last_seen_seconds"] or 0.0),
@@ -791,12 +927,77 @@ class QAService:
             "tracked_people": people_summary,
         }
 
+        registered_members: list[dict[str, str]] = []
+        try:
+            member_rows = self.connection.execute(
+                """
+                SELECT p.id, p.name, MIN(fe.image_path) as image_path
+                FROM people p
+                LEFT JOIN face_embeddings fe ON p.id = fe.person_id
+                GROUP BY p.id, p.name
+                ORDER BY p.id
+                """
+            ).fetchall()
+            for mr in member_rows:
+                registered_members.append({
+                    "id": mr["id"],
+                    "name": str(mr["name"]),
+                    "image_path": str(mr["image_path"] or ""),
+                })
+        except Exception:
+            pass
+
+        detection_logs: list[dict[str, Any]] = []
+        if (
+            session_or_video_id == "all_cameras"
+            or camera_id is not None
+            or (session_or_video_id and session_or_video_id.startswith("live_session_"))
+        ):
+            dl_conditions = []
+            dl_params: list[Any] = []
+            if camera_id is not None:
+                dl_conditions.append("dl.camera_id = ?")
+                dl_params.append(camera_id)
+            if session_or_video_id and session_or_video_id.startswith("live_session_"):
+                try:
+                    dl_sid = int(session_or_video_id.removeprefix("live_session_"))
+                    dl_conditions.append("dl.session_id = ?")
+                    dl_params.append(dl_sid)
+                except ValueError:
+                    pass
+            dl_where = f"WHERE {' AND '.join(dl_conditions)}" if dl_conditions else ""
+            try:
+                raw_dl = self.connection.execute(
+                    f"""
+                    SELECT dl.id, dl.session_id, dl.camera_id, dl.member_id, dl.track_id,
+                           dl.status, dl.confidence, dl.snapshot_path, dl.detected_at,
+                           p.name as member_name,
+                           c.name as camera_name, c.location as camera_location
+                    FROM detection_logs dl
+                    LEFT JOIN people p ON dl.member_id = p.id
+                    LEFT JOIN cameras c ON dl.camera_id = c.id
+                    {dl_where}
+                    ORDER BY dl.detected_at DESC
+                    LIMIT 200
+                    """,
+                    dl_params,
+                ).fetchall()
+                for r in raw_dl:
+                    d = dict(r)
+                    d["wall_clock_time"] = self._compute_wall_clock_time(d.get("detected_at"), 0.0)
+                    detection_logs.append(d)
+            except Exception:
+                pass
+
         return {
-            "entities": [dict(r) for r in entities],
-            "threats": [dict(r) for r in threats],
-            "security_events": [dict(r) for r in security_events],
-            "alerts": [dict(r) for r in alerts],
+            "current_local_time": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S"),
+            "entities": entities,
+            "threats": threats,
+            "security_events": security_events,
+            "alerts": alerts,
+            "detection_logs": detection_logs,
             "video_people_summary": video_people_summary,
+            "registered_members": registered_members,
         }
 
     def _reason_with_gemini(
@@ -852,6 +1053,10 @@ TASKS:
 9. For identity questions, use member_name only when it belongs to the relevant track and explain uncertainty briefly. Mention attributes only if relevant to the question.
 10. Only claim that a person wears or carries an accessory when that label appears in the person's accessories_json or video_people_summary accessories. Include the person's snapshot, timestamp, bounding box, and the accessory confidence.
 11. Prefer security_events over frame-level threats. Treat each security event as one deduplicated incident and use its start_timestamp and end_timestamp.
+12. ALWAYS include exact wall-clock date/time ("wall_clock_time") when answering when an event occurred (use "current_local_time" to resolve relative dates like "hôm nay" / today).
+13. When answering where or when a person appeared ("ở đâu", "camera nào", "vị trí nào", "ngày nào", e.g., "Trần Tuấn Hải xuất hiện ở camera nào vào ngày nào"), ALWAYS check "detection_logs", "entities", "alerts", and "video_people_summary". Filter by date ("wall_clock_time") if a date is specified, and list every matching "camera_name", "camera_location", and "wall_clock_time" along with any accessories and matching evidence snapshots.
+14. For aggregate queries across camera streams (e.g., "hôm nay có bao nhiêu sự kiện...", "ngày 8 tháng 12 có sự kiện nào..."), filter "security_events", "alerts", and "threats" by matching the date in "wall_clock_time" (YYYY-MM-DD) and return ALL matching abnormal events on that date with their "evidences" ("snapshot_path", "event_type", "confidence", "start_timestamp", "end_timestamp").
+15. When asked which date/time a specific event occurred ("sự kiện ... diễn ra vào ngày nào", "lúc nào"), state the exact date and time from "wall_clock_time", along with "camera_name" and "camera_location".
 
 OUTPUT FORMAT: You MUST return ONLY a valid JSON object with NO markdown ticks, following this exact schema:
 {{
@@ -949,6 +1154,7 @@ OUTPUT FORMAT: You MUST return ONLY a valid JSON object with NO markdown ticks, 
         q_lower = user_question.lower()
         threats = context_data.get("threats", [])
         security_events = context_data.get("security_events", [])
+        alerts = context_data.get("alerts", [])
         entities = context_data.get("entities", [])
         person_entities = [
             e for e in entities
@@ -1000,6 +1206,211 @@ OUTPUT FORMAT: You MUST return ONLY a valid JSON object with NO markdown ticks, 
             "violence": "hành vi bạo lực",
             "fighting": "đánh nhau / ẩu đả",
         }
+
+        # --- 0. TRUY VẤN THEO NGÀY CỤ THỂ & VỊ TRÍ CAMERA CỦA THÀNH VIÊN ---
+        target_date_str: str | None = None
+        now_local = datetime.now().astimezone()
+        if "hôm nay" in q_lower:
+            target_date_str = now_local.strftime("%Y-%m-%d")
+        elif "hôm qua" in q_lower:
+            target_date_str = (now_local - timedelta(days=1)).strftime("%Y-%m-%d")
+        else:
+            m_vn = re.search(r"ngày\s+(\d{1,2})\s+tháng\s+(\d{1,2})(?:\s+năm\s+(\d{4}))?", q_lower)
+            m_slash = re.search(r"(\d{1,2})/(\d{1,2})(?:/(\d{4}))?", q_lower)
+            m_date = m_vn or m_slash
+            if m_date:
+                d_day = int(m_date.group(1))
+                d_month = int(m_date.group(2))
+                d_year = int(m_date.group(3)) if m_date.group(3) else now_local.year
+                if 1 <= d_month <= 12 and 1 <= d_day <= 31:
+                    target_date_str = f"{d_year:04d}-{d_month:02d}-{d_day:02d}"
+
+        detection_logs = context_data.get("detection_logs", [])
+        registered_members_ctx = context_data.get("registered_members", [])
+        matched_member_in_q = next(
+            (rm["name"] for rm in registered_members_ctx if rm.get("name") and rm["name"].lower() in q_lower),
+            None,
+        )
+        if (matched_member_in_q or any(w in q_lower for w in ["camera nào", "vị trí camera", "vị trí nào", "xuất hiện ở"])) and (detection_logs or person_entities):
+            # Gather all appearances from detection_logs and person_entities
+            appearances = []
+            for dl in detection_logs:
+                m_name = dl.get("member_name")
+                if matched_member_in_q and m_name != matched_member_in_q:
+                    continue
+                wc = str(dl.get("wall_clock_time") or "")
+                if target_date_str and not wc.startswith(target_date_str):
+                    continue
+                appearances.append({
+                    "member_name": m_name or "Người chưa xác định",
+                    "camera_name": dl.get("camera_name") or f"Camera {dl.get('camera_id')}",
+                    "camera_location": dl.get("camera_location") or "",
+                    "wall_clock_time": wc,
+                    "snapshot_path": str(dl.get("snapshot_path") or ""),
+                    "confidence": dl.get("confidence"),
+                    "frame_id": None,
+                    "ts": 0.0,
+                })
+            for pe in person_entities:
+                m_name = pe.get("member_name")
+                if matched_member_in_q and m_name != matched_member_in_q:
+                    continue
+                wc = str(pe.get("wall_clock_time") or "")
+                if target_date_str and not wc.startswith(target_date_str):
+                    continue
+                if pe.get("camera_name") or pe.get("camera_id") is not None:
+                    appearances.append({
+                        "member_name": m_name or "Người chưa xác định",
+                        "camera_name": pe.get("camera_name") or f"Camera {pe.get('camera_id')}",
+                        "camera_location": pe.get("camera_location") or "",
+                        "wall_clock_time": wc,
+                        "snapshot_path": str(pe.get("frame_path") or ""),
+                        "confidence": pe.get("confidence"),
+                        "frame_id": pe.get("frame_id"),
+                        "ts": float(pe.get("timestamp_seconds", 0.0)),
+                    })
+
+            if appearances and (matched_member_in_q or target_date_str or any(w in q_lower for w in ["camera nào", "vị trí camera", "vị trí nào"])):
+                cam_summary = []
+                seen_cams = set()
+                evs = []
+                for ap in appearances:
+                    cam_label = ap["camera_name"] + (f" ({ap['camera_location']})" if ap["camera_location"] else "")
+                    wc = ap["wall_clock_time"]
+                    key = (cam_label, wc[:16])
+                    if key not in seen_cams:
+                        seen_cams.add(key)
+                        cam_summary.append(f"{cam_label} lúc {wc}" if wc else cam_label)
+                    if ap["snapshot_path"] and len(evs) < 5:
+                        evs.append({
+                            "frame_id": ap["frame_id"],
+                            "start_timestamp": ap["ts"],
+                            "end_timestamp": ap["ts"] + 2.0,
+                            "snapshot_path": ap["snapshot_path"],
+                            "highlight_bbox": None,
+                            "explanation_vi": f"{ap['member_name']} tại {cam_label}" + (f" ({wc})" if wc else ""),
+                            "event_type": "identity_appearance",
+                            "detected_label": ap["member_name"],
+                            "confidence": ap["confidence"],
+                        })
+                who_lbl = matched_member_in_q or "Đối tượng"
+                date_lbl = f" trong ngày {target_date_str}" if target_date_str else ""
+                return {
+                    "translated_query_en": f"Camera locations and dates for {who_lbl}: {user_question}",
+                    "question_type": QAQuestionType.IDENTITY,
+                    "reasoning_en": f"Found {len(appearances)} appearance record(s) for {who_lbl}.",
+                    "response_vi": f"{who_lbl} đã xuất hiện{date_lbl} tại: {'; '.join(cam_summary[:10])}.",
+                    "evidences": evs,
+                }
+            elif matched_member_in_q and target_date_str:
+                return {
+                    "translated_query_en": f"Camera locations on {target_date_str} for {matched_member_in_q}",
+                    "question_type": QAQuestionType.IDENTITY,
+                    "reasoning_en": f"No appearances found for {matched_member_in_q} on {target_date_str}.",
+                    "response_vi": f"Không ghi nhận {matched_member_in_q} xuất hiện ở camera nào trong ngày {target_date_str}.",
+                    "evidences": [],
+                }
+
+        if target_date_str and any(w in q_lower for w in ["sự kiện", "cảnh báo", "bất thường", "có gì", "cháy", "đánh", "cướp", "trộm", "súng", "bắn", "dao", "bằng chứng"]):
+            date_sec = [e for e in security_events if str(e.get("wall_clock_time") or "").startswith(target_date_str)]
+            date_alerts = [a for a in alerts if str(a.get("wall_clock_time") or "").startswith(target_date_str)]
+            date_threats = [t for t in threats if str(t.get("wall_clock_time") or "").startswith(target_date_str)]
+
+            combined = []
+            seen_keys = set()
+            for ev in date_sec:
+                ev_type = str(ev.get("event_type") or "event")
+                snap = str(ev.get("snapshot_path") or "")
+                key = (ev_type, snap, ev.get("wall_clock_time"))
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    combined.append({
+                        "frame_id": ev.get("primary_frame_id"),
+                        "start_timestamp": float(ev.get("start_timestamp", 0.0)),
+                        "end_timestamp": float(ev.get("end_timestamp", ev.get("start_timestamp", 0.0))),
+                        "snapshot_path": snap,
+                        "highlight_bbox": parse_bbox(ev),
+                        "event_type": ev_type,
+                        "detected_label": ev_type,
+                        "confidence": ev.get("confidence"),
+                        "camera_name": ev.get("camera_name"),
+                        "camera_location": ev.get("camera_location"),
+                        "wall_clock_time": ev.get("wall_clock_time"),
+                    })
+            for al in date_alerts:
+                ev_type = str(al.get("alert_type") or "alert")
+                snap = str(al.get("snapshot_path") or "")
+                key = (ev_type, snap, al.get("wall_clock_time"))
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    combined.append({
+                        "frame_id": None,
+                        "start_timestamp": 0.0,
+                        "end_timestamp": 0.0,
+                        "snapshot_path": snap,
+                        "highlight_bbox": None,
+                        "event_type": ev_type,
+                        "detected_label": ev_type,
+                        "confidence": al.get("confidence"),
+                        "camera_name": al.get("camera_name"),
+                        "camera_location": al.get("camera_location"),
+                        "wall_clock_time": al.get("wall_clock_time"),
+                    })
+            for th in date_threats:
+                ev_type = str(th.get("threat_type") or "threat")
+                snap = str(th.get("snapshot_path") or "")
+                key = (ev_type, snap, th.get("wall_clock_time"))
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    combined.append({
+                        "frame_id": th.get("frame_id"),
+                        "start_timestamp": float(th.get("timestamp_seconds", 0.0)),
+                        "end_timestamp": float(th.get("timestamp_seconds", 0.0)) + 2.0,
+                        "snapshot_path": snap,
+                        "highlight_bbox": parse_bbox(th),
+                        "event_type": ev_type,
+                        "detected_label": ev_type,
+                        "confidence": th.get("confidence"),
+                        "camera_name": th.get("camera_name"),
+                        "camera_location": th.get("camera_location"),
+                        "wall_clock_time": th.get("wall_clock_time"),
+                    })
+
+            if combined:
+                descs = []
+                evs = []
+                for item in combined[:20]:
+                    et = item["event_type"]
+                    cam = item.get("camera_name")
+                    loc = item.get("camera_location")
+                    cam_str = f" tại {cam}" + (f" ({loc})" if loc else "") if cam else ""
+                    wc = item.get("wall_clock_time") or target_date_str
+                    descs.append(f"{et}{cam_str} lúc {wc}")
+                    evs.append({
+                        "frame_id": item["frame_id"],
+                        "start_timestamp": item["start_timestamp"],
+                        "end_timestamp": item["end_timestamp"],
+                        "snapshot_path": item["snapshot_path"],
+                        "highlight_bbox": item["highlight_bbox"],
+                        "explanation_vi": f"{et}{cam_str} ({wc})",
+                        "event_type": et,
+                        "detected_label": item["detected_label"],
+                        "confidence": item["confidence"],
+                    })
+                return {
+                    "translated_query_en": f"Events on date {target_date_str}: {user_question}",
+                    "question_type": QAQuestionType.TEMPORAL,
+                    "reasoning_en": f"Found {len(combined)} event(s) on {target_date_str}.",
+                    "response_vi": f"Trong ngày {target_date_str} ghi nhận {len(combined)} sự kiện bất thường: {'; '.join(descs)}.",
+                    "evidences": evs,
+                }
+            return {
+                "translated_query_en": f"Events on date {target_date_str}: {user_question}",
+                "question_type": QAQuestionType.TEMPORAL,
+                "reasoning_en": f"No events recorded on {target_date_str}.",
+                "response_vi": f"Không ghi nhận sự kiện bất thường nào trong ngày {target_date_str}.",
+                "evidences": [],
+            }
 
         # --- A. TRƯỜNG HỢP: HỎI VỀ XE MÁY / TRỘM XE MÁY ---
         if is_asking_bike:
@@ -1978,18 +2389,39 @@ OUTPUT FORMAT: You MUST return ONLY a valid JSON object with NO markdown ticks, 
                 }
 
         # 5. KIỂM TRA SỰ XUẤT HIỆN / DANH TÍNH (Identity & Presence)
-        if any(w in q_lower for w in ["có ai", "ai xuất hiện", "có người nào", "người lạ", "nhận diện ai", "ai trong video", "có người không", "danh tính", "người đó là ai", "ai đây", "tên là gì", "người này là ai", "là ai", "danh tính người"]):
-            if tracked_people_list or person_entities:
-                if known_members:
-                    p = tracked_people_list[0] if tracked_people_list else {}
+        if any(w in q_lower for w in ["có ai", "ai xuất hiện", "có người nào", "người lạ", "nhận diện ai", "ai trong video", "có người không", "danh tính", "người đó là ai", "ai đây", "tên là gì", "người này là ai", "là ai", "danh tính người", "có ảnh", "ảnh người", "hình ảnh", "hình người", "ảnh của"]):
+            registered_members = context_data.get("registered_members", [])
+            matched_reg = next(
+                (rm for rm in registered_members if rm.get("name") and rm["name"].lower() in q_lower),
+                None,
+            )
+            if tracked_people_list or person_entities or matched_reg:
+                reg_photo = ""
+                if matched_reg and matched_reg.get("image_path"):
+                    reg_photo = matched_reg["image_path"]
+                elif known_members:
+                    rm_match = next((rm for rm in registered_members if rm.get("name") in known_members and rm.get("image_path")), None)
+                    if rm_match:
+                        reg_photo = rm_match["image_path"]
+
+                if known_members or matched_reg:
+                    display_names = known_members or ([matched_reg["name"]] if matched_reg else [])
+                    p = next((tp for tp in tracked_people_list if tp.get("member_name")), tracked_people_list[0] if tracked_people_list else {})
                     top_c = color_vn_names.get(p.get("clothing_top_color"), p.get("clothing_top_color", "xanh dương"))
                     bot_c = color_vn_names.get(p.get("clothing_bottom_color"), p.get("clothing_bottom_color", "đen"))
                     acc_list = [acc_vn_names.get(a, a) for a in p.get("accessories", [])]
                     acc_desc = f", có đeo {', '.join(acc_list)}" if acc_list else ""
+                    move_dir = p.get("movement_direction")
+                    move_desc = f", hướng di chuyển: {move_dir}" if move_dir and move_dir != "unknown" else ""
+                    cam_name = p.get("camera_name") or (person_entities[0].get("camera_name") if person_entities else None)
+                    cam_loc = p.get("camera_location") or (person_entities[0].get("camera_location") if person_entities else None)
+                    cam_desc = f" tại camera {cam_name}" + (f" ({cam_loc})" if cam_loc else "") if cam_name else ""
+                    wc_time = person_entities[0].get("wall_clock_time") if person_entities else None
+                    wc_desc = f" vào lúc {wc_time}" if wc_time else ""
                     first_t = float(p.get("first_seen_seconds", 0.0))
                     last_t = float(p.get("last_seen_seconds", first_t))
                     time_desc = f"tại {first_t:.2f}s" if abs(first_t - last_t) < 0.5 else f"từ mốc {first_t:.2f}s đến {last_t:.2f}s"
-                    resp = f"Người xuất hiện trong video được hệ thống nhận diện là **{', '.join(known_members)}** (đã có hồ sơ danh tính trong cơ sở dữ liệu hệ thống). Đối tượng mặc áo {top_c}, quần {bot_c}{acc_desc}, xuất hiện {time_desc}."
+                    resp = f"Người xuất hiện trong video được hệ thống nhận diện là **{', '.join(known_members)}** (đã có hồ sơ danh tính trong cơ sở dữ liệu hệ thống){cam_desc}{wc_desc}. Đối tượng mặc áo {top_c}, quần {bot_c}{acc_desc}{move_desc}, xuất hiện {time_desc}."
                 elif person_entities:
                     timestamps = [e.get("timestamp_seconds", 0.0) for e in person_entities]
                     min_t, max_t = min(timestamps), max(timestamps)
@@ -2005,6 +2437,11 @@ OUTPUT FORMAT: You MUST return ONLY a valid JSON object with NO markdown ticks, 
 
                 first_frame_id = person_entities[0].get("frame_id") if person_entities else None
                 first_ts = person_entities[0].get("timestamp_seconds", 0.0) if person_entities else 0.0
+                snap_path = (
+                    reg_photo
+                    if (reg_photo and any(w in q_lower for w in ["có ảnh", "ảnh người", "hình ảnh", "hình người", "ảnh của"]))
+                    else (person_entities[0].get("frame_path", "") if person_entities else reg_photo)
+                )
                 return {
                     "translated_query_en": f"Who appears in the video / person identity: {user_question}?",
                     "question_type": QAQuestionType.IDENTITY,
@@ -2014,10 +2451,10 @@ OUTPUT FORMAT: You MUST return ONLY a valid JSON object with NO markdown ticks, 
                         "frame_id": first_frame_id,
                         "start_timestamp": first_ts,
                         "end_timestamp": first_ts + 2.0,
-                        "snapshot_path": person_entities[0].get("frame_path", "") if person_entities else "",
+                        "snapshot_path": snap_path,
                         "highlight_bbox": json.loads(person_entities[0]["bbox_json"]) if (person_entities and person_entities[0].get("bbox_json")) else None,
-                        "explanation_vi": f"Đối tượng xuất hiện tại mốc {first_ts:.2f}s",
-                    }],
+                        "explanation_vi": f"Ảnh đối tượng tại mốc {first_ts:.2f}s" if person_entities else "Ảnh hồ sơ đã đăng ký",
+                    }] if snap_path else [],
                 }
 
         if person_entities and any(phrase in q_lower for phrase in (
@@ -2073,7 +2510,138 @@ OUTPUT FORMAT: You MUST return ONLY a valid JSON object with NO markdown ticks, 
 
         events = context_data.get("security_events", [])
         threats = context_data.get("threats", [])
+        alerts = context_data.get("alerts", [])
         entities = context_data.get("entities", [])
+        registered_members = context_data.get("registered_members", [])
+
+        # English date-filtered events ("today", "yesterday", "December 8", "dec 8", "YYYY-MM-DD")
+        target_date_str: str | None = None
+        now_local = datetime.now().astimezone()
+        if mentions(("today", "hôm nay")):
+            target_date_str = now_local.strftime("%Y-%m-%d")
+        elif mentions(("yesterday", "hôm qua")):
+            target_date_str = (now_local - timedelta(days=1)).strftime("%Y-%m-%d")
+        else:
+            months_en = {
+                "january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3,
+                "april": 4, "apr": 4, "may": 5, "june": 6, "jun": 6, "july": 7, "jul": 7,
+                "august": 8, "aug": 8, "september": 9, "sep": 9, "sept": 9,
+                "october": 10, "oct": 10, "november": 11, "nov": 11, "december": 12, "dec": 12,
+            }
+            m_en = re.search(
+                r"\b(" + "|".join(months_en.keys()) + r")\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?\b",
+                question,
+            )
+            m_iso = re.search(r"\b(\d{4})-(\d{2})-(\d{2})\b", question)
+            if m_en:
+                d_month = months_en[m_en.group(1)]
+                d_day = int(m_en.group(2))
+                d_year = int(m_en.group(3)) if m_en.group(3) else now_local.year
+                if 1 <= d_day <= 31:
+                    target_date_str = f"{d_year:04d}-{d_month:02d}-{d_day:02d}"
+            elif m_iso:
+                target_date_str = m_iso.group(0)
+
+        if target_date_str and mentions(("event", "events", "incident", "incidents", "alert", "alerts", "happened", "occurred", "fire", "shooting", "robbery", "theft", "fighting", "evidence")):
+            matched_items = []
+            seen_keys = set()
+            for ev in events:
+                if str(ev.get("wall_clock_time") or "").startswith(target_date_str):
+                    et = str(ev.get("event_type") or "event")
+                    snap = str(ev.get("snapshot_path") or "")
+                    k = (et, snap, ev.get("wall_clock_time"))
+                    if k not in seen_keys:
+                        seen_keys.add(k)
+                        matched_items.append((et, ev.get("primary_frame_id"), float(ev.get("start_timestamp", 0.0)), float(ev.get("end_timestamp", ev.get("start_timestamp", 0.0))), snap, ev.get("confidence"), ev.get("camera_name"), ev.get("camera_location"), ev.get("wall_clock_time")))
+            for al in alerts:
+                if str(al.get("wall_clock_time") or "").startswith(target_date_str):
+                    et = str(al.get("alert_type") or "alert")
+                    snap = str(al.get("snapshot_path") or "")
+                    k = (et, snap, al.get("wall_clock_time"))
+                    if k not in seen_keys:
+                        seen_keys.add(k)
+                        matched_items.append((et, None, 0.0, 0.0, snap, al.get("confidence"), al.get("camera_name"), al.get("camera_location"), al.get("wall_clock_time")))
+            for th in threats:
+                if str(th.get("wall_clock_time") or "").startswith(target_date_str):
+                    et = str(th.get("threat_type") or "threat")
+                    snap = str(th.get("snapshot_path") or "")
+                    k = (et, snap, th.get("wall_clock_time"))
+                    if k not in seen_keys:
+                        seen_keys.add(k)
+                        matched_items.append((et, th.get("frame_id"), float(th.get("timestamp_seconds", 0.0)), float(th.get("timestamp_seconds", 0.0)) + 2.0, snap, th.get("confidence"), th.get("camera_name"), th.get("camera_location"), th.get("wall_clock_time")))
+
+            if matched_items:
+                descs = []
+                evs = []
+                for et, fid, st, en, snap, conf, cam, loc, wc in matched_items[:20]:
+                    cam_str = f" at {cam}" + (f" ({loc})" if loc else "") if cam else ""
+                    descs.append(f"{et}{cam_str} at {wc}")
+                    evs.append({
+                        "frame_id": fid,
+                        "start_timestamp": st,
+                        "end_timestamp": en,
+                        "snapshot_path": snap,
+                        "highlight_bbox": None,
+                        "explanation_vi": f"{et}{cam_str} ({wc})",
+                        "event_type": et,
+                        "detected_label": et,
+                        "confidence": conf,
+                    })
+                return answer(
+                    QAQuestionType.TEMPORAL,
+                    f"Recorded {len(matched_items)} abnormal event(s) on {target_date_str}: {'; '.join(descs)}.",
+                    evs,
+                )
+            return answer(QAQuestionType.TEMPORAL, f"No abnormal events recorded on {target_date_str}.")
+
+        # English photo / identity lookup
+        if mentions(("photo", "image", "picture")):
+            matched_reg = next(
+                (rm for rm in registered_members if rm.get("name") and rm["name"].casefold() in question),
+                None,
+            )
+            if matched_reg and matched_reg.get("image_path"):
+                return answer(
+                    QAQuestionType.IDENTITY,
+                    f"Here is the registered profile photo for {matched_reg['name']}.",
+                    [{
+                        "frame_id": None,
+                        "start_timestamp": 0.0,
+                        "end_timestamp": 0.0,
+                        "snapshot_path": matched_reg["image_path"],
+                        "highlight_bbox": None,
+                        "explanation_vi": f"Registered profile photo of {matched_reg['name']}",
+                        "event_type": "identity_profile",
+                        "detected_label": matched_reg["name"],
+                        "confidence": 1.0,
+                    }],
+                )
+
+        # English location / time query
+        if mentions(("which camera", "what camera", "where", "when did", "what date", "what time")) and (events or alerts):
+            items = events or alerts
+            first = items[0]
+            et = first.get("event_type") or first.get("alert_type") or "event"
+            cam = first.get("camera_name")
+            loc = first.get("camera_location")
+            cam_str = f" at camera {cam}" + (f" ({loc})" if loc else "") if cam else ""
+            wc = first.get("wall_clock_time") or ""
+            time_str = f" on {wc}" if wc else ""
+            return answer(
+                QAQuestionType.TEMPORAL,
+                f"Detected {et}{cam_str}{time_str}.",
+                [{
+                    "frame_id": first.get("primary_frame_id"),
+                    "start_timestamp": float(first.get("start_timestamp", 0.0)),
+                    "end_timestamp": float(first.get("end_timestamp", first.get("start_timestamp", 0.0))),
+                    "snapshot_path": first.get("snapshot_path", ""),
+                    "highlight_bbox": None,
+                    "explanation_vi": f"{et}{cam_str}{time_str}",
+                    "event_type": et,
+                    "detected_label": et,
+                    "confidence": first.get("confidence"),
+                }],
+            )
         people = [row for row in entities
                   if row.get("entity_type") == "person" or row.get("label") == "person"]
         counting = mentions(("how many people", "how many persons", "how many folks", "number of people",

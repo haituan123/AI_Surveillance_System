@@ -398,11 +398,6 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
     final text = presetText ?? _questionController.text.trim();
     if (text.isEmpty || _sending) return;
 
-    if (_selectedScope == _liveScope && !_hasActiveLiveSource) {
-      _showSnackBar('Khởi động livestream trước khi đặt câu hỏi.');
-      return;
-    }
-
     if (presetText == null) {
       _questionController.clear();
     }
@@ -420,11 +415,15 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
       final responseMessage = await _qaService.askQuestion(
         question: text,
         conversationId: conversationId,
-        cameraId: _selectedScope == _liveScope ? _liveStatus?.cameraId : null,
+        cameraId: (_selectedScope == _liveScope && _hasActiveLiveSource)
+            ? _liveStatus?.cameraId
+            : null,
         sessionOrVideoId: _selectedScope == _liveScope
-            ? _liveSessionSourceId
+            ? (_hasActiveLiveSource ? _liveSessionSourceId : 'all_cameras')
             : _selectedScope == 'all'
-            ? null
+            ? 'all_uploaded'
+            : _selectedScope == 'all_cameras'
+            ? 'all_cameras'
             : _selectedScope,
         sessionOrVideoIds: _selectedScope == 'all'
             ? _uploadedVideos.map((video) => video.videoId).toList()
