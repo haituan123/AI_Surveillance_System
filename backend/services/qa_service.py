@@ -1047,14 +1047,14 @@ TASKS:
 3. Determine question category ("question_type"): one of ["identity", "attribute", "threat", "temporal", "count", "object_reasoning", "general"].
 4. Use an empty "reasoning_en" unless a brief evidence note adds useful context.
 5. Put the conversational answer in "response_vi". The field name does not set its language.
-6. Include up to three relevant evidence items with indexed timestamps, bounding boxes, snapshot paths, and short explanations in the reply language. Use [] when no evidence supports the answer.
+6. Include up to six relevant evidence items, prioritizing one representative evidence item per distinct "event_type" in "security_events" (so events like "robbery_backpack" are not omitted when other events exist), with indexed timestamps, bounding boxes, snapshot paths, and short explanations in the reply language. Use [] when no evidence supports the answer.
 7. For clothing questions, distinguish clothing_top_color (áo) from clothing_bottom_color (quần).
-8. For people counts, use the indexed observations and separate simultaneous detections from track totals. Tracks are not verified unique people. If the question includes a clothing color, count only observations matching the requested color and garment. Explain sampling limits briefly.
+8. For people counts ("bao nhiêu người", "mấy người"), ALWAYS use "video_people_summary.max_concurrent_people" as the primary count of people appearing in the video (e.g., "tối đa 4 người"), because ByteTrack splits a single occluded/re-entering person into multiple "track_id"s ("total_tracked_people"). Do NOT claim "total_tracked_people" is the total number of distinct real people, and NEVER count the number of rows in "entities". If the question includes a clothing color, count only matching observations. Explain sampling limits briefly.
 9. For identity questions, use member_name only when it belongs to the relevant track and explain uncertainty briefly. Mention attributes only if relevant to the question.
 10. Only claim that a person wears or carries an accessory when that label appears in the person's accessories_json or video_people_summary accessories. Include the person's snapshot, timestamp, bounding box, and the accessory confidence.
 11. Prefer security_events over frame-level threats. Treat each security event as one deduplicated incident and use its start_timestamp and end_timestamp.
 12. ALWAYS include exact wall-clock date/time ("wall_clock_time") when answering when an event occurred (use "current_local_time" to resolve relative dates like "hôm nay" / today).
-13. When answering where or when a person appeared ("ở đâu", "camera nào", "vị trí nào", "ngày nào", e.g., "Trần Tuấn Hải xuất hiện ở camera nào vào ngày nào"), ALWAYS check "detection_logs", "entities", "alerts", and "video_people_summary". Filter by date ("wall_clock_time") if a date is specified, and list every matching "camera_name", "camera_location", and "wall_clock_time" along with any accessories and matching evidence snapshots.
+13. When answering where or when a person appeared ("ở đâu", "camera nào", "vị trí nào", "ngày nào", e.g., "Trần Tuấn Hải xuất hiện ở camera nào vào ngày nào"), ALWAYS check "detection_logs", "entities", "alerts", and "video_people_summary". Filter by date ("wall_clock_time") if a date is specified, and format "response_vi" clearly with line breaks and bullet points (one line per camera/time, e.g., "- Camera: <camera_name> (<camera_location>) — Thời gian: <wall_clock_time>") instead of a single long paragraph.
 14. For aggregate queries across camera streams (e.g., "hôm nay có bao nhiêu sự kiện...", "ngày 8 tháng 12 có sự kiện nào..."), filter "security_events", "alerts", and "threats" by matching the date in "wall_clock_time" (YYYY-MM-DD) and return ALL matching abnormal events on that date with their "evidences" ("snapshot_path", "event_type", "confidence", "start_timestamp", "end_timestamp").
 15. When asked which date/time a specific event occurred ("sự kiện ... diễn ra vào ngày nào", "lúc nào"), state the exact date and time from "wall_clock_time", along with "camera_name" and "camera_location".
 
@@ -1295,11 +1295,12 @@ OUTPUT FORMAT: You MUST return ONLY a valid JSON object with NO markdown ticks, 
                         })
                 who_lbl = matched_member_in_q or "Đối tượng"
                 date_lbl = f" trong ngày {target_date_str}" if target_date_str else ""
+                formatted_lines = "\n".join(f"- {line}" for line in cam_summary[:10])
                 return {
                     "translated_query_en": f"Camera locations and dates for {who_lbl}: {user_question}",
                     "question_type": QAQuestionType.IDENTITY,
                     "reasoning_en": f"Found {len(appearances)} appearance record(s) for {who_lbl}.",
-                    "response_vi": f"{who_lbl} đã xuất hiện{date_lbl} tại: {'; '.join(cam_summary[:10])}.",
+                    "response_vi": f"{who_lbl} đã xuất hiện{date_lbl} tại:\n{formatted_lines}",
                     "evidences": evs,
                 }
             elif matched_member_in_q and target_date_str:
@@ -1819,9 +1820,17 @@ OUTPUT FORMAT: You MUST return ONLY a valid JSON object with NO markdown ticks, 
         if is_asking_general_threat or is_asking_theft:
             all_security_events = list(security_events)
             if all_security_events:
+                # Pick the highest-confidence incident per event_type so diverse threats (e.g. robbery_backpack) are never hidden
+                by_type: dict[str, dict[str, Any]] = {}
+                for ev in all_security_events:
+                    et = str(ev.get("event_type") or "security_event")
+                    if et not in by_type or float(ev.get("confidence") or 0.0) > float(by_type[et].get("confidence") or 0.0):
+                        by_type[et] = ev
+                selected_events = sorted(by_type.values(), key=lambda e: float(e.get("start_timestamp") or 0.0))
+
                 evidences_list = []
                 event_descs = []
-                for ev in all_security_events[:3]:  # Top 3 sự kiện tiêu biểu
+                for ev in selected_events[:6]:
                     start_ts = float(ev.get("start_timestamp", 0.0))
                     end_ts = float(ev.get("end_timestamp", start_ts))
                     ev_type = ev.get("event_type", "security_event")

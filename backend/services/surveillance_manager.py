@@ -453,8 +453,8 @@ class LiveSurveillanceManager:
                                         for j in range(i + 1, len(analysis.tracks)):
                                             b1 = analysis.tracks[i].bounding_box
                                             b2 = analysis.tracks[j].bounding_box
-                                            if (max(b1.x1, b2.x1) < min(b1.x2, b2.x2) + 200) and (
-                                                max(b1.y1, b2.y1) < min(b1.y2, b2.y2) + 200
+                                            if (max(b1.x1, b2.x1) < min(b1.x2, b2.x2) + 150) and (
+                                                max(b1.y1, b2.y1) < min(b1.y2, b2.y2) + 150
                                             ):
                                                 u_box = BoundingBox(
                                                     min(b1.x1, b2.x1),

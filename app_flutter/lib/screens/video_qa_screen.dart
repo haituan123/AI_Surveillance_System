@@ -988,41 +988,28 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
       _showSnackBar('Không xác định được video nguồn của bằng chứng này.');
       return;
     }
-    // Previewing evidence must never change which videos the chat queries.
     final position = Duration(
       milliseconds: (evidence.startTimestamp * 1000).round(),
     );
+    if (!_showVideoRail) {
+      setState(() => _showVideoRail = true);
+    }
     final player =
         _videoKey('rail_${source.videoId}').currentState ??
         _videoKey('grid_${source.videoId}').currentState;
-    if (player != null && _selectedScope == source.videoId) {
+    if (player != null) {
       await player.seekTo(position);
       return;
     }
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        content: SizedBox(
-          width: 640,
-          child: AspectRatio(
-            aspectRatio: 16 / 9,
-            child: _QAVideoPlayerCard(
-              video: source,
-              displayName: _videoDisplayName(source),
-              contentUrl: _qaService.videoContentUrl(source.videoId),
-              isQueryTarget: false,
-              startPosition: position,
-            ),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: Text('Đóng'),
-          ),
-        ],
-      ),
-    );
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      final deferredPlayer =
+          _videoKey('rail_${source.videoId}').currentState ??
+          _videoKey('grid_${source.videoId}').currentState;
+      if (deferredPlayer != null) {
+        await deferredPlayer.seekTo(position);
+      }
+    });
   }
 
   Widget _buildLivePreview({double? height}) {
@@ -2052,33 +2039,6 @@ class _VideoQAScreenState extends State<VideoQAScreen> {
                 ),
                 const SizedBox(height: 6),
               ],
-              // Timestamp badge
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-                decoration: BoxDecoration(
-                  color: Colors.black87,
-                  borderRadius: BorderRadius.circular(AppRadii.sm),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.timer_outlined, size: 12, color: Colors.white),
-                    const SizedBox(width: 4),
-                    Flexible(
-                      child: Text(
-                        'Mốc: ${ev.formattedTimeRange}',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontSize: 11,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 6),
-
               // Snapshot Image Thumbnail
               ClipRRect(
                 borderRadius: BorderRadius.circular(AppRadii.sm),

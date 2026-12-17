@@ -91,20 +91,6 @@ class UploadedVideoAnalyzer:
             objects, threats = self.detector.evaluate_detections(raw,
                 person_boxes=[track.bounding_box for track in analysis.tracks], frame_bgr=frame)
 
-            # Check sudden muzzle flash / kinetic recoil for shooting
-            if analysis.tracks and len(self.frames) >= 2:
-                import numpy as _np
-                gray_prev = cv2.cvtColor(self.frames[-2], cv2.COLOR_BGR2GRAY)
-                gray_curr = cv2.cvtColor(self.frames[-1], cv2.COLOR_BGR2GRAY)
-                diff_val = float(_np.mean(cv2.absdiff(gray_prev, gray_curr)))
-                if diff_val > 22.0 and not any(t.threat_type == ThreatType.SHOOTING for t in threats):
-                    conf = round(min(0.96, max(0.75, 0.65 + (diff_val / 80.0) * 0.35)), 2)
-                    threats.append(ThreatEvent(
-                        ThreatType.SHOOTING,
-                        conf,
-                        "Active shooting or firearm discharge confirmed via rapid flash and kinetic recoil",
-                        analysis.tracks[0].bounding_box,
-                    ))
             if analysis.tracks and len(self.frames) >= 2:
                 boxes = [track.bounding_box for track in analysis.tracks]
                 box = BoundingBox(min(b.x1 for b in boxes), min(b.y1 for b in boxes),
@@ -112,13 +98,17 @@ class UploadedVideoAnalyzer:
                 small_box = BoundingBox(int(box.x1 * 320 / width), int(box.y1 * 180 / height),
                                        int(box.x2 * 320 / width), int(box.y2 * 180 / height))
                 suspected = None
-                if any(t.threat_type == ThreatType.WEAPON_DRAWN for t in threats):
+                has_high_conf_gun = any(
+                    t.threat_type == ThreatType.WEAPON_DRAWN and float(t.confidence) >= 0.65
+                    for t in threats
+                )
+                if has_high_conf_gun:
                     suspected = ThreatType.SHOOTING
                 elif any(t.threat_type == ThreatType.THEFT for t in threats):
                     suspected = ThreatType.THEFT
                 elif len(boxes) == 1 or any(
-                    max(a.x1, b.x1) < min(a.x2, b.x2) + 200
-                    and max(a.y1, b.y1) < min(a.y2, b.y2) + 200
+                    max(a.x1, b.x1) < min(a.x2, b.x2) + 150
+                    and max(a.y1, b.y1) < min(a.y2, b.y2) + 150
                     for i, a in enumerate(boxes)
                     for b in boxes[i + 1 :]
                 ):
@@ -133,6 +123,9 @@ class UploadedVideoAnalyzer:
                     label = str(result.action_type)
                     # Prevent false violence/fighting on single-person non-violent clips
                     if label in {ThreatType.VIOLENCE.value, ThreatType.FIGHTING.value} and len(analysis.tracks) < 2:
+                        label = "normal"
+                    # Shooting requires BOTH YOLO gun detection (conf >= 0.65) AND VideoMAE confirmation
+                    if label == ThreatType.SHOOTING.value and not has_high_conf_gun:
                         label = "normal"
                     if label != "normal":
                         actions.append({"label": label, "confidence": result.confidence,

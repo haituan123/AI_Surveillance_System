@@ -214,7 +214,7 @@ For local runs, add these optional settings to `backend/.env`. For Docker, set
 them in the root `.env`; Compose forwards them to the backend:
 
 ```dotenv
-UPLOAD_VIDEO_ANALYSIS_FPS=8
+UPLOAD_VIDEO_ANALYSIS_FPS=6
 UPLOAD_VIDEO_HEAVY_FPS=2
 ```
 
@@ -245,6 +245,8 @@ For a focused uploaded-video check from the repository root on Windows:
 cd app_flutter
 flutter test test/uploaded_video_player_test.dart
 ```
+Run this project backend by venv of python:
+.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
 
 Use the project `.venv` for real AI verification; a global Python installation may
 pass tests using test doubles while lacking Ultralytics or InsightFace.

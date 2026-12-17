@@ -268,16 +268,6 @@ class ThreatAndObjectDetector:
                                         bounding_box=pbox,
                                     )
                                 )
-                            # Drive-by motorcycle robbery frequently snatches phones / bags
-                            if specific_threat == ThreatType.ROBBERY_MOTORBIKE:
-                                threat_events.append(
-                                    ThreatEvent(
-                                        threat_type=ThreatType.ROBBERY_PHONE,
-                                        confidence=conf,
-                                        description_en=f"Possible drive-by snatch robbery with {obj.label}",
-                                        bounding_box=pbox,
-                                    )
-                                )
                             break
 
         return detected_objects, threat_events

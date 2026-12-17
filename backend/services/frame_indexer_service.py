@@ -91,7 +91,7 @@ class FrameIndexerService:
                 for j in range(i + 1, len(analysis.tracks)):
                     b1 = analysis.tracks[i].bounding_box
                     b2 = analysis.tracks[j].bounding_box
-                    if (max(b1.x1, b2.x1) < min(b1.x2, b2.x2) + 200) and (max(b1.y1, b2.y1) < min(b1.y2, b2.y2) + 200):
+                    if (max(b1.x1, b2.x1) < min(b1.x2, b2.x2) + 150) and (max(b1.y1, b2.y1) < min(b1.y2, b2.y2) + 150):
                         u_box = BoundingBox(
                             min(b1.x1, b2.x1),
                             min(b1.y1, b2.y1),
@@ -131,9 +131,9 @@ class FrameIndexerService:
                     )
                 )
 
-        # Check interaction: Weapon drawn or muzzle flash / shooting
+        # Check interaction: Weapon drawn (gun conf >= 0.65) or knife threat -> verify with VideoMAE
         for threat in list(threat_events):
-            if threat.threat_type == ThreatType.WEAPON_DRAWN:
+            if threat.threat_type == ThreatType.WEAPON_DRAWN and float(threat.confidence) >= 0.65:
                 act_res = self.action_verifier.verify_clip(
                     buffer,
                     interaction_box=threat.bounding_box,
@@ -148,31 +148,23 @@ class FrameIndexerService:
                             bounding_box=threat.bounding_box,
                         )
                     )
+            elif threat.threat_type == ThreatType.KNIFE_THREAT and len(buffer) >= 2:
+                act_res = self.action_verifier.verify_clip(
+                    buffer,
+                    interaction_box=threat.bounding_box,
+                    suspected_action=ThreatType.KNIFE_THREAT,
+                )
+                if act_res.is_suspicious and act_res.action_type in [ThreatType.KNIFE_THREAT, ThreatType.VIOLENCE, "knife_threat"]:
+                    threat_events.append(
+                        ThreatEvent(
+                            threat_type=ThreatType.KNIFE_THREAT,
+                            confidence=max(threat.confidence, act_res.confidence),
+                            description_en=act_res.description_en,
+                            bounding_box=threat.bounding_box,
+                        )
+                    )
 
-        # Check sudden muzzle flash or intense kinetic recoil in armed confrontations
-        if analysis.tracks and len(buffer) >= 2:
-            gray_prev = cv2.cvtColor(buffer[-2], cv2.COLOR_BGR2GRAY)
-            gray_curr = cv2.cvtColor(buffer[-1], cv2.COLOR_BGR2GRAY)
-            diff_val = float(np.mean(cv2.absdiff(gray_prev, gray_curr)))
-            if diff_val > 18.0:
-                pbox = analysis.tracks[0].bounding_box
-                conf = round(min(0.96, max(0.75, 0.65 + (diff_val / 80.0) * 0.35)), 2)
-                threat_events.append(
-                    ThreatEvent(
-                        threat_type=ThreatType.SHOOTING,
-                        confidence=conf,
-                        description_en="Active shooting or firearm discharge confirmed via rapid flash and kinetic recoil",
-                        bounding_box=pbox,
-                    )
-                )
-                threat_events.append(
-                    ThreatEvent(
-                        threat_type=ThreatType.WEAPON_DRAWN,
-                        confidence=conf,
-                        description_en="Firearm or weapon drawn during shooting",
-                        bounding_box=pbox,
-                    )
-                )
+        # Shooting requires BOTH YOLO gun detection (conf >= 0.65) AND VideoMAE confirmation above.
 
         # Detect glasses / eyewear accessory for each person
         for track in analysis.tracks:

@@ -1,9 +1,15 @@
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import Lock
 
 import numpy as np
 
 from backend.ai.contracts import BoundingBox, TrackedPerson
-from backend.app.config import PERSON_DETECTION_THRESHOLD, YOLO_MODEL_PATH
+from backend.app.config import (
+    PERSON_DETECTION_THRESHOLD,
+    WEAPON_YOLO_MODEL_PATH,
+    YOLO_MODEL_PATH,
+)
 
 
 class YoloByteTracker:
@@ -13,13 +19,27 @@ class YoloByteTracker:
         self,
         *,
         model_path: str = YOLO_MODEL_PATH,
+        weapon_model_path: str = WEAPON_YOLO_MODEL_PATH,
         confidence: float = PERSON_DETECTION_THRESHOLD,
     ) -> None:
         self.model_path = model_path
+        self.weapon_model_path = weapon_model_path
         self.confidence = confidence
         self._model = None
         self._object_model = None
+        self._weapon_model = None
+        self._weapon_checked = False
         self._load_lock = Lock()
+        self._executor = ThreadPoolExecutor(max_workers=2)
+        self._device = self._resolve_device()
+
+    @staticmethod
+    def _resolve_device() -> str:
+        try:
+            import torch
+            return "0" if torch.cuda.is_available() else "cpu"
+        except Exception:
+            return "cpu"
 
     def _get_model(self):
         with self._load_lock:
@@ -38,6 +58,18 @@ class YoloByteTracker:
         # Share the same YOLO model instance to avoid double RAM/VRAM usage.
         return self._get_model()
 
+    def _get_weapon_model(self):
+        with self._load_lock:
+            if not self._weapon_checked:
+                self._weapon_checked = True
+                if self.weapon_model_path and Path(self.weapon_model_path).is_file():
+                    try:
+                        from ultralytics import YOLO
+                        self._weapon_model = YOLO(self.weapon_model_path)
+                    except Exception:
+                        self._weapon_model = None
+            return self._weapon_model
+
     def track_frame(self, frame_bgr: np.ndarray) -> list[TrackedPerson]:
         if frame_bgr is None or frame_bgr.size == 0:
             return []
@@ -48,6 +80,7 @@ class YoloByteTracker:
             tracker="bytetrack.yaml",
             classes=[0],
             conf=self.confidence,
+            device=self._device,
             verbose=False,
         )
         if not results:
@@ -88,29 +121,77 @@ class YoloByteTracker:
         if frame_bgr is None or frame_bgr.size == 0:
             return []
 
-        results = self._get_object_model().predict(
-            source=frame_bgr,
-            conf=confidence,
-            verbose=False,
-        )
-        if not results or results[0].boxes is None:
-            return []
+        weapon_model = self._get_weapon_model()
+        obj_model = self._get_object_model()
 
-        result = results[0]
-        detections: list[dict] = []
-        for box in result.boxes:
-            class_id = int(box.cls.item())
-            coordinates = box.xyxy[0].cpu().numpy().astype(int)
-            detections.append(
-                {
-                    "label": str(result.names.get(class_id, class_id)),
-                    "confidence": float(box.conf.item()),
-                    "x1": int(coordinates[0]),
-                    "y1": int(coordinates[1]),
-                    "x2": int(coordinates[2]),
-                    "y2": int(coordinates[3]),
-                }
+        def _run_coco():
+            return obj_model.predict(
+                source=frame_bgr,
+                conf=confidence,
+                device=self._device,
+                verbose=False,
             )
+
+        def _run_weapon():
+            return weapon_model.predict(
+                source=frame_bgr,
+                conf=max(confidence, 0.45),
+                device=self._device,
+                verbose=False,
+            )
+
+        if weapon_model is not None:
+            fut_coco = self._executor.submit(_run_coco)
+            fut_weapon = self._executor.submit(_run_weapon)
+            results = fut_coco.result()
+            w_results = fut_weapon.result()
+        else:
+            results = _run_coco()
+            w_results = None
+
+        detections: list[dict] = []
+        if results and results[0].boxes is not None:
+            result = results[0]
+            for box in result.boxes:
+                class_id = int(box.cls.item())
+                lbl = str(result.names.get(class_id, class_id))
+                # Only yolov8n_weapon detects knives/guns; standard yolov8n skips knife
+                if lbl.lower() == "knife":
+                    continue
+                coordinates = box.xyxy[0].cpu().numpy().astype(int)
+                detections.append(
+                    {
+                        "label": lbl,
+                        "confidence": float(box.conf.item()),
+                        "x1": int(coordinates[0]),
+                        "y1": int(coordinates[1]),
+                        "x2": int(coordinates[2]),
+                        "y2": int(coordinates[3]),
+                    }
+                )
+
+        if w_results and w_results[0].boxes is not None:
+            _weapon_labels = {
+                "knife", "scissors", "gun", "pistol", "rifle",
+                "handgun", "shotgun", "firearm", "weapon", "fire", "smoke",
+            }
+            w_res = w_results[0]
+            for box in w_res.boxes:
+                class_id = int(box.cls.item())
+                lbl = str(w_res.names.get(class_id, class_id)).lower()
+                if lbl not in _weapon_labels:
+                    continue
+                coordinates = box.xyxy[0].cpu().numpy().astype(int)
+                detections.append(
+                    {
+                        "label": lbl,
+                        "confidence": float(box.conf.item()),
+                        "x1": int(coordinates[0]),
+                        "y1": int(coordinates[1]),
+                        "x2": int(coordinates[2]),
+                        "y2": int(coordinates[3]),
+                    }
+                )
         return detections
 
     def reset(self) -> None:
