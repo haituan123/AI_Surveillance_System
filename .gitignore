@@ -1,33 +1,51 @@
+
+# Python
 __pycache__/
 *.py[cod]
+
+# Database
 backend/database/*.db
+
+# Backend data
 backend/data/known_faces/*
 backend/data/embeddings/*
 backend/data/snapshots/*
 backend/data/test_videos/*
 backend/data/temp_uploads/*
-backend/models/
+
+# Weapon dataset - DO NOT PUSH
+backend/data/weapon dataset/
+
+# Keep empty folders
 !backend/data/known_faces/.gitkeep
 !backend/data/embeddings/.gitkeep
 !backend/data/snapshots/.gitkeep
 !backend/data/test_videos/.gitkeep
 !backend/data/temp_uploads/.gitkeep
+
+# AI Models
+backend/models/
 *.pt
 *.onnx
 *.npy
-.env
-.DS_Store
 
-# Environments & IDE
+# Environment
+.env
 .venv/
 venv/
 ENV/
 env/
+
+# IDE
 .idea/
 .vscode/
 
+# OS
+.DS_Store
+
+# Logs
 *.log
-backend/*.log
+
 # Build and caches
 Backend2/
 build/
@@ -35,5 +53,3 @@ app_flutter/build/
 app_flutter/android/build/
 .dart_tool/
 app_flutter/.dart_tool/
-*.log
-backend/*.log
