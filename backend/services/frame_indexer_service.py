@@ -203,9 +203,29 @@ class FrameIndexerService:
 
         # Lưu ảnh snapshot nếu có người hoặc có threat
         if person_count > 0 or threat_events:
-            self.snapshots_dir.mkdir(parents=True, exist_ok=True)
+            target_dir = self.snapshots_dir
+            if camera_id is not None and session_or_video_id.startswith("live_session_"):
+                _threat_folder_map = {
+                    "knife_threat": "knife_threat",
+                    "weapon_drawn": "weapon_drawn",
+                    "shooting": "weapon_drawn",
+                    "fire_smoke": "fire_smoke",
+                    "theft": "robbery",
+                    "robbery_motorbike": "robbery",
+                    "robbery_backpack": "robbery",
+                    "robbery_phone": "robbery",
+                    "violence": "fighting",
+                    "fighting": "fighting",
+                }
+                if threat_events:
+                    raw_t = getattr(threat_events[0].threat_type, "value", str(threat_events[0].threat_type))
+                    folder_name = _threat_folder_map.get(raw_t, raw_t)
+                    target_dir = self.snapshots_dir / folder_name
+                elif any(t.member_id is not None for t in analysis.tracks):
+                    target_dir = self.snapshots_dir / "known"
+            target_dir.mkdir(parents=True, exist_ok=True)
             snapshot_filename = f"frame_{session_or_video_id}_{frame_number}_{int(timestamp_seconds*1000)}.jpg"
-            full_path = self.snapshots_dir / snapshot_filename
+            full_path = target_dir / snapshot_filename
             cv2.imwrite(str(full_path), frame_bgr)
             frame_snapshot_path = serialize_storage_path(full_path)
 

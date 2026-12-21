@@ -15,6 +15,7 @@ from backend.app.config import (
     INSIGHTFACE_MODEL_NAME,
     INSIGHTFACE_ROOT,
     MIN_DETECTED_FACE_SIZE,
+    SFACE_MODEL_PATH,
     serialize_storage_path,
 )
 
@@ -30,7 +31,10 @@ class SingleFaceEmbedding:
 
 
 class InsightFaceEmbeddingManager:
+    """Detects faces with InsightFace and extracts L2-normalized SFace embeddings (128-dim)."""
+
     _app = None
+    _sface = None
     _lock = Lock()
 
     def extract_embedding(self, image_content: bytes, filename: str) -> np.ndarray:
@@ -54,10 +58,10 @@ class InsightFaceEmbeddingManager:
                 f"Embedding model detected multiple faces: {filename}"
             )
 
-        embedding = np.asarray(faces[0].normed_embedding, dtype=np.float32)
+        embedding = self._extract_sface_feature(image, faces[0])
         if embedding.size == 0:
             raise EmbeddingExtractionError(
-                f"Embedding model returned an empty vector: {filename}"
+                f"SFace model returned an empty vector: {filename}"
             )
         face_box = self._face_box_from_embedding_face(faces[0], filename)
         return SingleFaceEmbedding(face_box=face_box, embedding=embedding)
@@ -95,11 +99,55 @@ class InsightFaceEmbeddingManager:
             return None, None
 
         best_face = max(faces, key=lambda face: float(face.det_score))
-        embedding = np.asarray(best_face.normed_embedding, dtype=np.float32)
+        embedding = self._extract_sface_feature(image, best_face)
         if embedding.size == 0:
             return None, float(best_face.det_score)
-        embedding /= np.linalg.norm(embedding) + 1e-10
         return embedding, float(best_face.det_score)
+
+    @classmethod
+    def _extract_sface_feature(cls, image_bgr: np.ndarray, face) -> np.ndarray:
+        sface = cls._get_sface()
+        bbox = np.asarray(face.bbox, dtype=np.float32)
+        h, w = image_bgr.shape[:2]
+        x1 = max(0, int(bbox[0]))
+        y1 = max(0, int(bbox[1]))
+        x2 = min(w, int(bbox[2]))
+        y2 = min(h, int(bbox[3]))
+
+        kps = getattr(face, "kps", None)
+        if kps is not None and np.asarray(kps).shape == (5, 2):
+            pts = np.asarray(kps, dtype=np.float32).reshape(-1)
+            face_info = np.concatenate(
+                [
+                    np.array([x1, y1, max(1.0, x2 - x1), max(1.0, y2 - y1)], dtype=np.float32),
+                    pts,
+                    np.array([float(getattr(face, "det_score", 1.0))], dtype=np.float32),
+                ]
+            ).reshape(1, -1)
+            aligned = sface.alignCrop(image_bgr, face_info[0])
+        else:
+            crop = image_bgr[y1:y2, x1:x2]
+            if crop.size == 0:
+                return np.empty(0, dtype=np.float32)
+            aligned = cv2.resize(crop, (112, 112))
+
+        feat = sface.feature(aligned).reshape(-1).astype(np.float32)
+        norm = float(np.linalg.norm(feat))
+        if norm <= 1e-10:
+            return np.empty(0, dtype=np.float32)
+        return feat / norm
+
+    @classmethod
+    def _get_sface(cls):
+        with cls._lock:
+            if cls._sface is None:
+                if not SFACE_MODEL_PATH.is_file():
+                    raise RuntimeError(
+                        f"SFace model not found at {SFACE_MODEL_PATH}. "
+                        "Download face_recognition_sface_2021dec.onnx from OpenCV Zoo."
+                    )
+                cls._sface = cv2.FaceRecognizerSF.create(str(SFACE_MODEL_PATH), "")
+            return cls._sface
 
     @classmethod
     def _get_app(cls):

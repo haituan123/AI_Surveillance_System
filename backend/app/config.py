@@ -73,7 +73,7 @@ EMBEDDINGS_DIR = _path_setting(
     "EMBEDDINGS_DIR",
     DATA_DIR / "embeddings",
 )
-SNAPSHOTS_DIR = _path_setting(
+SNAPSHOTS_DIR = _path_setting( 
     "SNAPSHOTS_DIR",
     DATA_DIR / "snapshots",
 )
@@ -94,6 +94,10 @@ INSIGHTFACE_ROOT = _path_setting(
     MODELS_DIR / "insightface",
 )
 INSIGHTFACE_MODEL_NAME = os.getenv("INSIGHTFACE_MODEL_NAME", "buffalo_l")
+SFACE_MODEL_PATH = _path_setting(
+    "SFACE_MODEL_PATH",
+    MODELS_DIR / "opencv" / "sface" / "face_recognition_sface_2021dec.onnx",
+)
 YOLO_MODELS_DIR = _path_setting("YOLO_MODELS_DIR", MODELS_DIR / "yolo")
 
 ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
@@ -103,7 +107,7 @@ MIN_DETECTED_FACE_SIZE = _int_setting("MIN_DETECTED_FACE_SIZE", 40)
 FACE_CROP_PADDING_RATIO = _float_setting("FACE_CROP_PADDING_RATIO", 0.25)
 FACE_CROP_SIZE = _int_setting("FACE_CROP_SIZE", 160)
 FACE_DETECTION_THRESHOLD = _float_setting("FACE_DETECTION_THRESHOLD", 0.50)
-FACE_MATCH_THRESHOLD = _float_setting("FACE_MATCH_THRESHOLD", 0.35)
+FACE_MATCH_THRESHOLD = _float_setting("FACE_MATCH_THRESHOLD", 0.40)
 PERSON_DETECTION_THRESHOLD = _float_setting(
     "PERSON_DETECTION_THRESHOLD",
     0.50,

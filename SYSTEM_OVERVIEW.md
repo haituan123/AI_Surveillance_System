@@ -23,7 +23,7 @@ Tài liệu này tổng hợp toàn bộ thông tin kiến trúc, tính năng, l
 * **Cảnh báo xâm nhập & Lảng vảng:** Kích hoạt cảnh báo khi người lạ bước vào vùng cấm hoặc lảng vảng (loitering) vượt quá thời gian cho phép.
 
 ### 1.4. Phát hiện Mối đe dọa An ninh & Hành vi Bạo lực (Threat & Action Detection)
-* **Vũ khí & Vật thể nguy hiểm:** Phát hiện dao (`knife`), kéo (`scissors`), súng ngắn/dài (`gun`, `pistol`, `rifle`), gậy gộc.
+* **Vũ khí & Vật thể nguy hiểm:** Phát hiện dao (`knife`), súng ngắn/dài (`gun`, `pistol`, `rifle`), gậy gộc.
 * **Sự cố cháy nổ:** Phát hiện lửa (`fire`) và khói (`smoke`) trong khu vực giám sát.
 * **Hành vi bạo lực & Tội phạm:**
   * Đánh nhau, ẩu đả (`fighting`, `violence`).
@@ -121,7 +121,7 @@ Hệ thống có 3 đường ống (pipeline) xử lý video riêng biệt tối
 | **ByteTrack** | `bytetrack.yaml` (YOLO integration) | - Theo dõi chuyển động đa đối tượng liên khung hình (Multi-Object Tracking).<br>- Giữ ổn định `track_id` cho từng người khi di chuyển, khuất tầm nhìn ngắn hạn. |
 | **InsightFace (`buffalo_l`)** | ONNX Runtime Models | Gói mô hình thị giác khuôn mặt hàng đầu: |
 | ↳ **`det_10g.onnx`** | RetinaFace / SCRFD | Phát hiện vị trí khuôn mặt chính xác ngay cả khi bị nghiêng hoặc ánh sáng yếu. |
-| ↳ **`w600k_r50.onnx`** | ArcFace (ResNet-50) | Trích xuất vector đặc trưng khuôn mặt chuẩn hóa 512 chiều (`embedding`). |
+| ↳ **`face_recognition_sface_2021dec.onnx`** | SFace (ResNet-50) | Trích xuất vector đặc trưng khuôn mặt chuẩn hóa 128 chiều (`embedding`). |
 | ↳ **`2d106det.onnx`** | Landmark Detector | Xác định 106 điểm mốc trên khuôn mặt để căn chỉnh (Alignment) trước khi nhận dạng. |
 | **Cosine Similarity Matching** | Thuật toán vector đại số tuyến tính | So sánh khoảng cách góc giữa vector khuôn mặt quan sát được với thư viện mẫu. Ngưỡng nhận dạng chuẩn: $\ge 0.40$ (hoặc tùy biến trong cấu hình). |
 | **Recognition Buffer** | Thuật toán cửa sổ thời gian trượt | Tích lũy kết quả nhận diện khuôn mặt qua nhiều frame để loại bỏ hiện tượng nhấp nháy (Flickering). |
@@ -269,7 +269,7 @@ backend/
 │   ├── contracts.py                 # Định nghĩa Dataclass cơ sở (BoundingBox, TrackedPerson, FrameAnalysis)
 │   ├── person_tracker.py            # Bọc YOLOv8 + ByteTrack để theo dõi người qua từng khung hình
 │   ├── face_detector.py             # Phát hiện khuôn mặt trong ảnh bằng InsightFace RetinaFace
-│   ├── face_recognizer.py           # Trích xuất embedding ArcFace và so khớp nhận diện người
+│   ├── face_recognizer.py           # Trích xuất embedding SFace và so khớp nhận diện người
 │   ├── face_cropper.py              # Căn chỉnh và cắt chuẩn hóa vùng khuôn mặt
 │   ├── image_validator.py           # Kiểm tra chất lượng ảnh tải lên (độ phân giải, độ mờ, số lượng mặt)
 │   ├── embedding_manager.py         # Quản lý lưu trữ/nạp các mảng vector .npy vào bộ nhớ
@@ -355,11 +355,19 @@ app_flutter/lib/
     └── status_tile.dart             # Ô thẻ số liệu thống kê nhanh trên Dashboard
 ```
 
+## 8. CÁCH TẢI CÁC MODELS DEEP LEARNING VỀ:
+```
+1. Tải file model face_recognition_sface_2021dec.onnx từ OpenCV Zoo (URL có sẵn trong cell A9 của notebook) và đặt vào đúng đường dẫn: backend/models/opencv/sface/face_recognition_sface_2021dec.onnx.
+2. Các models yolo vào file notebook trong folder notebook sửa đường dẫn rồi chạy và tải về thư mục.
+```
 ---
 
-## 8. TÓM TẮT ĐIỂM ĐẶC TRƯNG NỔI BẬT CỦA HỆ THỐNG
+
+## 9. TÓM TẮT ĐIỂM ĐẶC TRƯNG NỔI BẬT CỦA HỆ THỐNG
 
 1. **Hiệu năng cao trên phần cứng tầm trung:** Tối ưu hóa cho GPU dân dụng (như GTX 1650 4GB) bằng cách dùng YOLOv8 Nano, FP16 trên PyTorch/ONNX, và lazy load các mô hình nặng.
 2. **Khả năng hoạt động linh hoạt (Hybrid AI):** Nếu có API Key Gemini và kết nối mạng, hệ thống tận dụng tối đa sức mạnh lập luận của Gemini 2.5 Flash. Khi không có mạng hoặc không có API Key, hệ thống tự động chuyển sang mô hình Heuristic và Rule-based cục bộ mà không làm gián đoạn người dùng.
 3. **Cơ chế truyền phát Video 206 Partial Content:** Tự code bộ StreamingResponse xử lý byte-range, giải quyết triệt để lỗi không phát được các video ghi hình màn hình có metadata `moov` nằm ở đuôi file.
 4. **Trực quan hóa bằng chứng rõ ràng:** Hỏi đáp an ninh không chỉ trả lời bằng văn bản đơn thuần mà luôn đính kèm mốc thời gian, tỷ lệ phần trăm tin cậy và ảnh chụp khoanh vùng đối tượng làm bằng chứng đối chiếu.
+---
+**Lưu ý các file notebook 5,6,7 có chữ new là so sánh các models phải chạy 10 lần và lấy kết quả trung bình để đảm bảo tính thuyết phục**

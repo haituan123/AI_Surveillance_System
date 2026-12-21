@@ -40,6 +40,8 @@ class InMemoryFaceGallery:
         best_similarity = -1.0
         for member_id, member_embeddings in candidates:
             for candidate in member_embeddings:
+                if candidate.shape != query.shape:
+                    continue
                 similarity = float(np.dot(query, candidate))
                 if similarity > best_similarity:
                     best_member_id = member_id

@@ -276,7 +276,14 @@ class LiveEventRecorder:
                     if alert[0] is track
                 ]
                 if not track_alerts:
-                    self._insert_detection_log(track, None, detected_at)
+                    known_snapshot_path = None
+                    if track.status is DetectionStatus.KNOWN:
+                        known_snapshot_path = self._save_snapshot(
+                            annotated_frame_jpeg,
+                            analysis,
+                            alert_type="known",
+                        )
+                    self._insert_detection_log(track, known_snapshot_path, detected_at)
                     continue
 
                 if not snapshot_by_type:
