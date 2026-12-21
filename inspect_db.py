@@ -34,3 +34,8 @@ if 'qa_evidences' in tables:
     for r in con.execute("SELECT * FROM qa_evidences ORDER BY id DESC LIMIT 5").fetchall():
         print(dict(r))
 
+if 'zones' in tables:
+    print("\n--- zones ---")
+    for r in con.execute("SELECT * FROM zones").fetchall():
+        print(dict(r))
+
