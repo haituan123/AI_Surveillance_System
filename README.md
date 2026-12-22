@@ -31,7 +31,7 @@ git clone --branch main https://github.com/haituan123/AI_Surveillance_System.git
 cd AI_Surveillance_System
 ```
 
-Run the commands below from the repository root.
+To review `v09` before it is merged, run `git switch v09` after cloning. Run the setup and launch commands below from the repository root.
 
 ### Local Windows
 
@@ -83,7 +83,7 @@ The backend downloads missing model weights into its named volume before startin
 docker compose down
 ```
 
-This stops the containers and keeps the database, runtime files, and models in named volumes. Windows and Docker use separate storage. Both use backend host port `8000` by default. Stop one before starting the other, or change the Docker host port in the root `.env`.
+This stops the containers and keeps the database, runtime files, and models in named volumes. Local and Docker installations use separate storage. Both use backend host port `8000` by default. To run both on Windows, use `-Port 8001` with `start_windows.ps1` or set a different `BACKEND_PORT` in Docker’s root `.env`.
 
 ## Use the app
 
@@ -95,7 +95,7 @@ This stops the containers and keeps the database, runtime files, and models in n
 | Workflow | How it works | Where the results go |
 | --- | --- | --- |
 | Live surveillance | Tracks people, compares faces with the member gallery, and evaluates configured zones and detections | Selected recognition events, alerts, and evidence are saved in SQLite and on disk |
-| Surveillance upload | Plays the source at its normal speed while the backend samples frames and produces overlays and events | Results belong to a temporary job. Finished jobs have a default 30-minute expiry and are cleaned up on manager activity |
+| Surveillance upload | Plays the source at its normal speed while the backend samples frames and produces overlays and events | Results are held in memory and disappear on backend restart. Finished jobs expire after 30 minutes by default, with cleanup triggered by later job activity |
 | Video QA | Retrieves indexed observations from live sessions or conversation uploads. Gemini answers are optional, with a local rule-based fallback | Conversations, messages, uploaded-video records, and indexed evidence persist |
 
 A live surveillance session and a temporary surveillance upload cannot run at the same time. Stop the current job before switching modes. Both upload features accept `.mp4`, `.avi`, `.mov`, `.mkv`, and `.webm`, with a default limit of 500 MiB per file. The browser must also support the video’s codec. MP4 with H.264 is a useful starting point.
@@ -109,7 +109,7 @@ A live surveillance session and a temporary surveillance upload cannot run at th
 | OpenCV SFace | 128-dimensional face embeddings | `models/opencv/sface/face_recognition_sface_2021dec.onnx` |
 | Custom YOLO checkpoint | Optional weapon detections | `models/runs/detect/yolov8n_weapon/weights/best.pt` |
 
-Local setup and Docker startup install any missing default weights for the first three rows. Setup preserves existing usable files. Keep a custom weapon checkpoint at the listed path or set `WEAPON_YOLO_MODEL_PATH`. For Docker, the checkpoint must be available inside the backend container’s model volume.
+Local setup and Docker startup download missing default weights for the first three rows. The first download needs internet access. If you configure a different YOLO checkpoint or InsightFace pack, supply its weights yourself. The custom weapon checkpoint is optional and has no automatic download. Put it at the listed path or set `WEAPON_YOLO_MODEL_PATH`. For Docker, the default path is under `/app/backend/` in the container, and the weights belong in the model volume.
 
 You can run setup again after updating the repository. It preserves `backend/.env` and existing data. If you enrolled members under ArcFace, re-enroll them to generate SFace embeddings. If your local `backend/.env` still sets `FACE_MATCH_THRESHOLD=0.35`, it takes precedence over the new default of `0.40`.
 
@@ -127,7 +127,9 @@ To restore missing models without reinstalling packages on Windows:
 | Docker host ports, Gemini settings, and Compose-managed sampling options | Root `.env`, optionally copied from [.env.example](.env.example) |
 | Defaults inside the backend container | [docker/backend.env](docker/backend.env) |
 
-Set `GEMINI_API_KEY` in the relevant `.env` and restart the backend to enable Gemini-powered answers. The backend sends the question and indexed context to Gemini when configured. Keep actual `.env` files out of version control.
+Video QA uses **Gemini 3.6 Flash** (`gemini-3.6-flash`) by default. If the primary call fails or returns no usable answer, it tries **Gemini 3.1 Flash-Lite** (`gemini-3.1-flash-lite`). With no API key or after both model calls fail, it answers using local rules. `GEMINI_MODEL` and `GEMINI_FALLBACK_MODEL` override the default model IDs.
+
+To enable Gemini, set `GEMINI_API_KEY` in `backend/.env` and restart the local backend. For Docker, set it in the root `.env` and run `docker compose up -d --force-recreate` to apply the new environment. Gemini requests include the question and indexed context as text. Keep actual `.env` files out of version control.
 
 `UPLOAD_VIDEO_ANALYSIS_FPS` and `UPLOAD_VIDEO_HEAVY_FPS` control temporary surveillance sampling. The provided templates set them to 8 and 2 respectively. Playback uses the original video speed. `VIDEO_QA_ANALYSIS_FPS` and `LIVE_QA_ANALYSIS_FPS` control indexing in the QA workflows.
 
@@ -135,7 +137,7 @@ Local runtime files live under `backend/database/`, `backend/data/`, and `backen
 
 ## Verify and troubleshoot
 
-- **Backend status** — Open [readiness](http://localhost:8000/health/readiness) or [FastAPI docs](http://localhost:8000/docs). Readiness checks the database and storage. To confirm model inference, run a real enrollment or analyze a short clip.
+- **Backend status** — Open [readiness](http://localhost:8000/health/readiness) or [FastAPI docs](http://localhost:8000/docs). A ready status verifies the database and storage. A real enrollment or short video analysis checks model inference.
 - **Windows startup failure** — Check `backend/backend_server.err.log` and `backend/backend_server.out.log`. If model setup failed, rerun setup to reuse the downloads that finished.
 - **Docker startup failure** — Run `docker compose config -q` to validate configuration, then `docker compose logs -f backend` to check startup errors and model download progress.
 - **Video plays without overlays** — Check job progress. Analysis can lag behind playback, and older overlay samples can be evicted from long uploads.
@@ -147,6 +149,8 @@ For development checks on Windows, install the test dependencies before running 
 .\.venv\Scripts\python.exe -m pip install -r backend/requirements-dev.txt
 .\scripts\verify_project.ps1
 ```
+
+The script runs backend tests, Flutter analysis, and Flutter tests in that order. It stops at the first failing stage.
 
 To check a backend that is already running, use `python scripts/smoke_test.py` from the repository root. It makes read-only requests to the default backend URL.
 

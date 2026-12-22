@@ -44,7 +44,7 @@ Tài liệu này tổng hợp toàn bộ thông tin kiến trúc, tính năng, l
 ### 1.7. Hỏi đáp Video An ninh thông minh (Surveillance Video QA / VQA RAG)
 * **Hỏi đáp ngôn ngữ tự nhiên:** Người dùng hỏi bằng tiếng Việt hoặc tiếng Anh về các sự kiện trong video (ví dụ: *"Có ai mặc áo đỏ không?", "Có vụ đánh nhau nào không?", "Xe máy bị trộm lúc nào?"*).
 * **Lập chỉ mục video chuyên sâu (Video Indexing):** Tải video lên phiên hỏi đáp, trích xuất khung hình định kỳ, phân tích màu sắc trang phục (áo, quần), hướng di chuyển, phát hiện vật thể, hành vi và lưu vào Database.
-* **Suy diễn ngữ nghĩa (RAG Engine):** Sử dụng Google Gemini 2.5 Flash (kèm bộ phân tích cục bộ Fallback) để phân tích ý định (Intent), truy vấn các bảng dữ liệu an ninh liên quan, và tổng hợp câu trả lời tiếng Việt chính xác.
+* **Suy diễn ngữ nghĩa (RAG Engine):** Sử dụng Google Gemini 3.6 Flash (kèm bộ phân tích cục bộ Fallback) để phân tích ý định (Intent), truy vấn các bảng dữ liệu an ninh liên quan, và tổng hợp câu trả lời tiếng Việt chính xác.
 * **Bằng chứng thị giác (Visual Evidence):** Trả về thẻ bằng chứng kèm ảnh snapshot có khoanh vùng đối tượng (Bounding Box), loại sự kiện, độ tin cậy (Confidence %) và nút nhảy đến đúng mốc thời gian video.
 * **Trình phát Video trực tuyến:** Tích hợp trình phát video tùy biến hỗ trợ HTTP Range Streaming (chuẩn 206 Partial Content), cho phép tua mượt mà cả với các video quay màn hình có metadata `moov` ở cuối file.
 
@@ -109,7 +109,7 @@ Hệ thống có 3 đường ống (pipeline) xử lý video riêng biệt tối
 5. **Truy vấn & Trả lời (RAG Pipeline):**
    * Nhận câu hỏi từ người dùng -> Dịch thuật & Nhận diện loại câu hỏi (`identity`, `attribute`, `threat`, `temporal`, `count`, `general`).
    * Lọc SQL kết hợp nhiều tiêu chí trên database.
-   * Gọi Gemini 2.5 Flash tổng hợp giải thích và chọn lọc bằng chứng hình ảnh (Evidences) đính kèm.
+   * Gọi Gemini 3.6 Flash tổng hợp giải thích và chọn lọc bằng chứng hình ảnh (Evidences) đính kèm.
 
 ---
 
@@ -128,7 +128,7 @@ Hệ thống có 3 đường ống (pipeline) xử lý video riêng biệt tối
 | **VideoMAE (Small)** | `MCG-NJU/videomae-small-finetuned-kinetics` (HuggingFace) | Phân tích chuỗi 16 khung hình không-thời gian (Spatiotemporal) để nhận dạng hành động phức tạp: Đánh nhau, giật đồ, tấn công. *(Tự động chuyển sang Spatial-Temporal Heuristics nếu chạy offline).* |
 | **HSV Color Classifier** | Xử lý ảnh OpenCV (ColorAnalyzer) | Chuyển đổi vùng áo và quần sang không gian màu HSV, dùng mặt nạ phân đoạn 12 gam màu cơ bản để xác định màu trang phục. |
 | **Ray Casting Polygon** | Thuật toán hình học máy tính | Xác định điểm neo của đối tượng có nằm trong đa giác vùng cấm hay không để kích hoạt cảnh báo xâm nhập. |
-| **Gemini 2.5 Flash** | Google Gemini API (REST) | Mô hình ngôn ngữ lớn (LLM) đảm nhiệm lý luận an ninh (Security Reasoning), phân tích ngữ nghĩa câu hỏi tự nhiên và trích xuất bằng chứng cho Video QA. |
+| **Gemini 3.6 Flash** | Google Gemini API (REST) | Mô hình ngôn ngữ lớn (LLM) đảm nhiệm lý luận an ninh (Security Reasoning), phân tích ngữ nghĩa câu hỏi tự nhiên và trích xuất bằng chứng cho Video QA. |
 
 ---
 
@@ -366,7 +366,7 @@ app_flutter/lib/
 ## 9. TÓM TẮT ĐIỂM ĐẶC TRƯNG NỔI BẬT CỦA HỆ THỐNG
 
 1. **Hiệu năng cao trên phần cứng tầm trung:** Tối ưu hóa cho GPU dân dụng (như GTX 1650 4GB) bằng cách dùng YOLOv8 Nano, FP16 trên PyTorch/ONNX, và lazy load các mô hình nặng.
-2. **Khả năng hoạt động linh hoạt (Hybrid AI):** Nếu có API Key Gemini và kết nối mạng, hệ thống tận dụng tối đa sức mạnh lập luận của Gemini 2.5 Flash. Khi không có mạng hoặc không có API Key, hệ thống tự động chuyển sang mô hình Heuristic và Rule-based cục bộ mà không làm gián đoạn người dùng.
+2. **Khả năng hoạt động linh hoạt (Hybrid AI):** Nếu có API Key Gemini và kết nối mạng, hệ thống tận dụng tối đa sức mạnh lập luận của Gemini 3.6 Flash. Khi không có mạng hoặc không có API Key, hệ thống tự động chuyển sang mô hình Heuristic và Rule-based cục bộ mà không làm gián đoạn người dùng.
 3. **Cơ chế truyền phát Video 206 Partial Content:** Tự code bộ StreamingResponse xử lý byte-range, giải quyết triệt để lỗi không phát được các video ghi hình màn hình có metadata `moov` nằm ở đuôi file.
 4. **Trực quan hóa bằng chứng rõ ràng:** Hỏi đáp an ninh không chỉ trả lời bằng văn bản đơn thuần mà luôn đính kèm mốc thời gian, tỷ lệ phần trăm tin cậy và ảnh chụp khoanh vùng đối tượng làm bằng chứng đối chiếu.
 ---
