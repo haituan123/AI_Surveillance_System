@@ -39,7 +39,7 @@ ENV BACKEND_HOST=0.0.0.0 \
 
 EXPOSE 8000
 
-CMD ["python", "-m", "uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["sh", "-c", "python -m backend.scripts.setup_models && exec python -m uvicorn backend.main:app --host 0.0.0.0 --port 8000"]
 
 
 FROM ghcr.io/cirruslabs/flutter:stable AS frontend-build

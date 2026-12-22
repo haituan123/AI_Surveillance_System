@@ -25,6 +25,9 @@ if [[ ! -f backend/.env ]]; then
   echo "Created backend/.env from the example."
 fi
 
+echo "Checking backend model files..."
+.venv/bin/python -m backend.scripts.setup_models
+
 if ! command -v flutter >/dev/null 2>&1; then
   echo "Flutter is required but was not found on PATH." >&2
   exit 1

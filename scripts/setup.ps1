@@ -84,6 +84,10 @@ if (-not $SkipBackend) {
         Copy-Item -LiteralPath $backendEnvExample -Destination $backendEnv
         Write-Host "Created backend\.env from the example."
     }
+
+    Write-Host "Checking backend model files..."
+    & $venvPython -m backend.scripts.setup_models
+    if ($LASTEXITCODE -ne 0) { throw "Backend model setup failed." }
 }
 
 if (-not $SkipFlutter) {

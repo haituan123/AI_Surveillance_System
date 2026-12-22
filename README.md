@@ -1,288 +1,178 @@
-# AI Face Recognition Security System
+# AI Surveillance System
 
-AI-assisted surveillance application with a Flutter interface and FastAPI
-backend. It can register known faces, monitor a camera, analyze uploaded video,
-raise security alerts, and answer questions about indexed surveillance footage.
+AI Surveillance System is the implementation for E01’s undergraduate thesis, *Design and Development of an Intelligent Video Surveillance System*, at the Posts and Telecommunications Institute of Technology (PTIT).
 
-## Features
+The app combines a Flutter interface with a Python FastAPI backend. It tracks people, matches visible faces against enrolled members, records live alerts and snapshots, analyzes uploaded videos, and answers questions using indexed surveillance evidence.
 
-- Register and manage known people from face images.
-- Detect and track people with YOLOv8 and ByteTrack.
-- Match faces against the known-person gallery with InsightFace.
-- Monitor a configured webcam and save meaningful logs, alerts, and snapshots.
-- Define restricted zones and alert when an unknown person lingers inside one.
-- Analyze uploaded videos without adding them to live-surveillance history.
-- Index video evidence and use Gemini for multilingual Video Q&A.
+## Goal and objectives
 
-Only one heavy analysis pipeline can run at a time. Live surveillance and the
-temporary uploaded-video analyzer are therefore mutually exclusive.
+The goal is to build an intelligent video surveillance system that helps users monitor live cameras and review recorded footage using searchable, timestamped evidence.
 
-## Method 1: run the web app with Docker
+- Detect and track people in live and uploaded video, and recognize enrolled members when their faces are visible.
+- Monitor restricted zones and record live alerts and snapshots for review.
+- Analyze uploaded recordings and let users inspect detections alongside playback.
+- Index surveillance evidence so users can ask questions and trace answers to the relevant frames and timestamps.
 
-Requirements: Git and Docker Desktop with Docker Compose.
+## Choose how to run it
 
-```powershell
-git clone <repository-url>
+| Setup | Use it for | Interface |
+| --- | --- | --- |
+| Local Windows or macOS | A webcam attached to the machine running the backend | Flutter desktop app |
+| Docker Compose | Browser access and uploaded-video analysis | [localhost:8080](http://localhost:8080) |
+
+Docker Desktop’s Linux containers may have limited access to the host webcam. Cameras are opened by the backend.
+
+### Get the code
+
+Clone the `main` branch:
+
+```bash
+git clone --branch main https://github.com/haituan123/AI_Surveillance_System.git
 cd AI_Surveillance_System
-Copy-Item .env.example .env
-docker compose up --build
 ```
 
-Open the web application at <http://localhost:8080>. The backend API and its
-interactive documentation are available at <http://localhost:8000/health/readiness>
-and <http://localhost:8000/docs>.
+Run the commands below from the repository root.
 
-The Video Q&A feature needs a Gemini API key. Put it in the root `.env` file
-before starting Docker:
+### Local Windows
 
-```dotenv
-GEMINI_API_KEY=your_key_here
-GEMINI_MODEL=gemini-3.6-flash
-GEMINI_FALLBACK_MODEL=gemini-3.1-flash-lite
-GEMINI_TIMEOUT_SECONDS=60
-```
-
-Video Q&A tries the primary model first, then the fallback model when the
-primary model is temporarily unavailable. The longer timeout prevents normal
-Gemini responses from being abandoned prematurely.
-
-Face recognition and video analysis work without that key. The first AI request
-may be slow while the YOLO and InsightFace assets are downloaded into the
-persistent model volume.
-
-Useful Docker commands:
-
-```powershell
-docker compose ps
-docker compose logs -f backend
-docker compose down
-docker compose up --build -d
-```
-
-The following named volumes survive normal container restarts:
-
-- `backend_database`: SQLite database
-- `backend_data`: registered images, snapshots, and runtime files
-- `backend_models`: downloaded AI models
-
-Running `docker compose down -v` deliberately deletes all three volumes and
-their saved application data.
-
-### Webcam note
-
-Docker Desktop may not expose the host webcam to a Linux container. Uploaded
-video works normally in Docker. For reliable laptop-webcam access, use the local
-Windows or macOS setup below.
-
-## Method 2: run the native app locally
-
-Requirements:
-
-- Python 3.12
-- Flutter SDK compatible with Dart 3.11 or newer
-- Git
-- Windows desktop: Visual Studio with Desktop development tools
-- macOS desktop: Xcode
-
-### Windows
-
-This method runs FastAPI from a project-local Python environment and Flutter as
-a native Windows desktop application. It is the recommended method when laptop
-webcam access is required.
-
-Requirements:
-
-- 64-bit Python 3.12 (the `py` launcher or `python` must be on `PATH`)
-- Flutter with Dart 3.11 or newer
-- Visual Studio 2022 with **Desktop development with C++** and a Windows SDK
-
-From PowerShell in the repository root, perform the one-time setup:
+Install 64-bit Python 3.12, Flutter with Dart 3.11.5 or a compatible newer Dart 3 release, and Visual Studio 2022 with **Desktop development with C++** and a Windows SDK. Open a PowerShell terminal in VS Code.
 
 ```powershell
 .\scripts\setup.ps1
 ```
 
-The script creates `.venv`, installs the Python and Flutter dependencies, and
-creates `backend\.env` from the committed example when needed. It also checks
-that Flutter can see the Visual Studio Windows desktop toolchain.
-
-For Video Q&A, put the Gemini key in the local backend configuration before
-starting the application:
-
-```dotenv
-# backend/.env
-GEMINI_API_KEY=your_key_here
-```
-
-Start the complete local application with one command:
+Setup creates or reuses `.venv`, installs Python and Flutter dependencies, creates `backend\.env` if missing, and downloads missing default AI weights. Wait for **Setup complete** before starting the app.
 
 ```powershell
 .\scripts\start_windows.ps1
 ```
 
-This starts the backend in the background, waits until it is ready, and then
-runs Flutter on Windows. When Flutter exits, the backend process started by the
-script is stopped automatically. Backend startup logs are written to
-`backend\backend_server.out.log` and `backend\backend_server.err.log`.
+The launcher starts FastAPI at `127.0.0.1:8000` and opens the Flutter desktop app. Close the app or press **Ctrl+C** to stop the backend the launcher started. If the launcher reused an already-running backend, stop that backend in its own terminal. For routine launches, run only the start script.
 
-Alternatively, run the two components in separate terminals. In the first
-terminal:
+For separate logs or development sessions, run `.\scripts\start_backend.ps1` and `.\scripts\start_flutter.ps1` in two terminals.
 
-```powershell
-.\scripts\start_backend.ps1
-```
+### Local macOS
 
-In the second terminal:
-
-```powershell
-.\scripts\start_flutter.ps1
-```
-
-The local Windows backend stores its database, uploaded files, and downloaded
-models under `backend\`. Docker uses separate named volumes, so Docker and local
-mode do not share runtime data by default.
-
-### macOS or Linux
+Install Python 3.12, Flutter with Dart 3.11.5 or a compatible newer Dart 3 release, and Xcode with its command-line tools.
 
 ```bash
 bash scripts/setup.sh
 bash scripts/start_backend.sh
 ```
 
-In a second terminal, start Flutter (the default target is macOS):
+In a second terminal at the repository root, start the macOS app.
 
 ```bash
 bash scripts/start_flutter.sh
 ```
 
-Override the target with `FLUTTER_DEVICE` and the API location with
-`BACKEND_URL` when needed.
+Press **Ctrl+C** in each terminal to stop both processes. The shell backend scripts also run on Linux. For the browser UI on Linux, use Docker Compose.
 
-The Flutter desktop application is intended for Windows and macOS. On Linux,
-the Docker-served Flutter web application is the simplest supported UI.
+### Docker Compose
 
-## First use
+Start Docker Desktop in Linux container mode, or use Docker Engine with the Compose plugin on Linux. Run:
 
-1. Register one or more known people from clear, single-face images.
-2. Open **Surveillance**.
-3. Choose **Live webcam**, add the laptop webcam if necessary, and start it; or
-   choose **Upload video** for temporary analysis.
-4. Review saved live events in **Logs & Alerts**.
-5. Open **Video Q&A** to upload/index footage and ask questions about it.
-
-Uploaded-video analyzer results are temporary and do not appear in persistent
-live-surveillance history. Video Q&A has its own conversations and indexed
-evidence stored in SQLite.
-
-### Surveillance: Upload video
-
-After upload registration, Flutter plays the original file through `media_kit`
-using `/video-analysis/{job_id}/content`. The HTTP Range endpoint supports seeking
-and returns `Cache-Control: private, no-store`. Playback keeps the source speed
-and aspect ratio and never waits for AI inference. Browser playback still depends
-on the browser supporting the source codec; MP4/H.264 is a useful compatibility choice.
-
-AI runs independently: person/face analysis defaults to 8 sampled frames per video
-second, with object/action analysis at 2 FPS. Flutter polls JSON status, events,
-and timestamped analysis approximately every 700 ms, not JPEG frames for playback.
-Boxes use contained-video coordinates; unavailable, future, or over-one-second-old
-AI results are hidden. Playback completion does not stop analysis.
-
-Each job retains at most 1,200 timeline samples (one per 250 ms bucket, preferring
-heavy-analysis samples) and 500 temporary events with associated snapshots. The
-action buffer holds at most 16 resized frames. Older timeline data is evicted, so
-seeking into an evicted interval may show no overlay. Threat/action metadata
-distinguishes heuristic outputs where available; labels depend on loaded models.
-
-Source files survive successful, failed, or cancelled analysis while the job
-exists. **Cancel analysis** deletes the job and stops processing; **Clear result**
-also deletes the job. Explicit deletion, TTL cleanup, and orderly backend shutdown
-remove owned source files, deferring unlink while a content reader is active.
-The default TTL is 30 minutes after analysis finishes. Cleanup is lazy, triggered
-by manager activity; it is not a periodic deletion timer. Jobs/results are held in
-memory and are lost on process restart. Abrupt termination can leave temporary
-files behind; orderly-shutdown cleanup should not be confused with crash recovery.
-
-## Configuration
-
-- Local backend settings: `backend/.env` (copy of `backend/.env.example`)
-- Docker host ports and Gemini credentials: root `.env` (copy of `.env.example`)
-- Docker backend defaults: `docker/backend.env`
-- Flutter backend URL: `--dart-define=BACKEND_URL=http://HOST:PORT`
-
-For local runs, add these optional settings to `backend/.env`. For Docker, set
-them in the root `.env`; Compose forwards them to the backend:
-
-```dotenv
-UPLOAD_VIDEO_ANALYSIS_FPS=6
-UPLOAD_VIDEO_HEAVY_FPS=2
+```bash
+docker compose up --build -d
+docker compose ps
 ```
 
-Both values must be finite and positive. Heavy analysis is capped at the
-person/face analysis rate. These settings change inference sampling, not video
-playback speed. Existing `.env` files are not overwritten by setup scripts; add
-the new settings manually if desired, or rely on these code defaults. Live webcam
-and Video Q&A sampling settings remain separate. The upload coordinator's fixed
-500-event cap is not overridden by the legacy `VIDEO_ANALYSIS_MAX_EVENTS` setting.
+The backend downloads missing model weights into its named volume before starting. The web frontend waits for backend readiness. Watch the first startup with `docker compose logs -f backend`, then open [the web app](http://localhost:8080) when the services are healthy.
 
-Do not commit either real `.env` file. Both are ignored by Git and excluded from
-the Docker build context.
+```bash
+docker compose down
+```
 
-## Verification
+This stops the containers and keeps the database, runtime files, and models in named volumes. Windows and Docker use separate storage. Both use backend host port `8000` by default. Stop one before starting the other, or change the Docker host port in the root `.env`.
 
-After local setup:
+## Use the app
+
+1. Open **Register** and enroll a member with clear photos containing one face each. Review the accepted and rejected images, then check the entry under **Members**.
+2. Open **Surveillance**. Choose **Live webcam**, then **Add laptop webcam** if you need to register the default camera. Choose **Upload video** to analyze a recording.
+3. In live mode, use **Restricted zones** to mark areas for monitoring. Open **Logs** to review live recognition events, alerts, and available snapshots.
+4. Open **Video QA** to select live evidence or upload a clip into a conversation. Wait for the uploaded clip to be indexed, then ask a question and inspect its evidence snapshots and timestamps.
+
+| Workflow | How it works | Where the results go |
+| --- | --- | --- |
+| Live surveillance | Tracks people, compares faces with the member gallery, and evaluates configured zones and detections | Selected recognition events, alerts, and evidence are saved in SQLite and on disk |
+| Surveillance upload | Plays the source at its normal speed while the backend samples frames and produces overlays and events | Results belong to a temporary job. Finished jobs have a default 30-minute expiry and are cleaned up on manager activity |
+| Video QA | Retrieves indexed observations from live sessions or conversation uploads. Gemini answers are optional, with a local rule-based fallback | Conversations, messages, uploaded-video records, and indexed evidence persist |
+
+A live surveillance session and a temporary surveillance upload cannot run at the same time. Stop the current job before switching modes. Both upload features accept `.mp4`, `.avi`, `.mov`, `.mkv`, and `.webm`, with a default limit of 500 MiB per file. The browser must also support the video’s codec. MP4 with H.264 is a useful starting point.
+
+## Models and existing installations
+
+| Model | Role | Default path relative to `backend/` |
+| --- | --- | --- |
+| YOLOv8n with ByteTrack | Person detection and tracking | `models/yolo/yolov8n.pt` |
+| InsightFace `buffalo_l` detector | Face detection and landmarks | `models/insightface/models/buffalo_l/det_10g.onnx` |
+| OpenCV SFace | 128-dimensional face embeddings | `models/opencv/sface/face_recognition_sface_2021dec.onnx` |
+| Custom YOLO checkpoint | Optional weapon detections | `models/runs/detect/yolov8n_weapon/weights/best.pt` |
+
+Local setup and Docker startup install any missing default weights for the first three rows. Setup preserves existing usable files. Keep a custom weapon checkpoint at the listed path or set `WEAPON_YOLO_MODEL_PATH`. For Docker, the checkpoint must be available inside the backend container’s model volume.
+
+You can run setup again after updating the repository. It preserves `backend/.env` and existing data. If you enrolled members under ArcFace, re-enroll them to generate SFace embeddings. If your local `backend/.env` still sets `FACE_MATCH_THRESHOLD=0.35`, it takes precedence over the new default of `0.40`.
+
+To restore missing models without reinstalling packages on Windows:
 
 ```powershell
+.\.venv\Scripts\python.exe -m backend.scripts.setup_models
+```
+
+## Configuration and storage
+
+| Setting | Where to configure it |
+| --- | --- |
+| Local backend settings, model paths, and analysis thresholds | `backend/.env`, created from [backend/.env.example](backend/.env.example) |
+| Docker host ports, Gemini settings, and Compose-managed sampling options | Root `.env`, optionally copied from [.env.example](.env.example) |
+| Defaults inside the backend container | [docker/backend.env](docker/backend.env) |
+
+Set `GEMINI_API_KEY` in the relevant `.env` and restart the backend to enable Gemini-powered answers. The backend sends the question and indexed context to Gemini when configured. Keep actual `.env` files out of version control.
+
+`UPLOAD_VIDEO_ANALYSIS_FPS` and `UPLOAD_VIDEO_HEAVY_FPS` control temporary surveillance sampling. The provided templates set them to 8 and 2 respectively. Playback uses the original video speed. `VIDEO_QA_ANALYSIS_FPS` and `LIVE_QA_ANALYSIS_FPS` control indexing in the QA workflows.
+
+Local runtime files live under `backend/database/`, `backend/data/`, and `backend/models/`. Docker uses the volumes `backend_database`, `backend_data`, and `backend_models`. The Compose ports are published on all host interfaces by default, and the app has no built-in login. Run it on a trusted network.
+
+## Verify and troubleshoot
+
+- **Backend status** — Open [readiness](http://localhost:8000/health/readiness) or [FastAPI docs](http://localhost:8000/docs). Readiness checks the database and storage. To confirm model inference, run a real enrollment or analyze a short clip.
+- **Windows startup failure** — Check `backend/backend_server.err.log` and `backend/backend_server.out.log`. If model setup failed, rerun setup to reuse the downloads that finished.
+- **Docker startup failure** — Run `docker compose config -q` to validate configuration, then `docker compose logs -f backend` to check startup errors and model download progress.
+- **Video plays without overlays** — Check job progress. Analysis can lag behind playback, and older overlay samples can be evicted from long uploads.
+- **Webcam won’t open** — Check that the source refers to the machine running the backend and close other apps using the webcam.
+
+For development checks on Windows, install the test dependencies before running the verification script.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r backend/requirements-dev.txt
 .\scripts\verify_project.ps1
 ```
 
-This runs the backend unit tests, Flutter static analysis, and Flutter tests.
+To check a backend that is already running, use `python scripts/smoke_test.py` from the repository root. It makes read-only requests to the default backend URL.
 
-For a focused uploaded-video check from the repository root on Windows:
+## Repository layout
 
-```powershell
-.\.venv\Scripts\python.exe -m unittest backend.tests.test_video_analysis_api backend.tests.test_video_analysis_manager backend.tests.test_uploaded_video_analyzer -v
-cd app_flutter
-flutter test test/uploaded_video_player_test.dart
-```
-Run this project backend by venv of python:
-.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
+| Path | Contents |
+| --- | --- |
+| `app_flutter/` | Flutter desktop and web client |
+| `backend/` | FastAPI routes, SQLite schema, AI models and pipelines, worker services, and backend tests |
+| `docker/` | Backend environment defaults and the Nginx configuration |
+| `scripts/` | Local setup, launch, and verification tools |
+| `notebooks/` | Research, model comparison, and training notebooks |
+| `docs/` | Project documents and data model diagrams |
 
-Use the project `.venv` for real AI verification; a global Python installation may
-pass tests using test doubles while lacking Ultralytics or InsightFace.
+See the [backend guide](backend/README.md) for endpoint and pipeline details.
 
-To validate the Docker Compose file without starting containers:
+## Team, copyright, and contact
 
-```powershell
-docker compose config -q
-```
+**E01 thesis team**, Posts and Telecommunications Institute of Technology
 
-This validates configuration only. After changing code or the frontend build,
-run `docker compose up --build -d` to rebuild and start the containers. In the web
-UI, verify upload, playback/seeking while AI runs, timeline overlays, and deletion.
-Browser network tools should show `206` Range responses and `private, no-store`
-for `/api/video-analysis/{job_id}/content`, and no uploaded `/frame` polling.
+- Trần Tuấn Hải
+- Huỳnh Bá Anh Khoa
+- Bùi Mạnh Khôi
 
-## Project layout
+**Academic supervisor** — Dr. Đỗ Đức Hào
 
-```text
-backend/       FastAPI API, SQLite services, AI pipeline, and tests
-app_flutter/   Flutter desktop/web interface
-docker/        Container environment and Nginx reverse proxy
-scripts/       Setup, startup, verification, and smoke-test helpers
-docs/          Project documents
-```
+Copyright © 2026 E01 project team, for the team’s original work. Third-party libraries and pretrained weights are distributed under their respective upstream terms.
 
-## Troubleshooting
-
-- Backend unavailable: open `/health/readiness` and inspect the returned checks.
-- First AI request is slow: wait for the model download and initialization.
-- Camera cannot open: close other apps using it and run the backend locally.
-- HTTP 409 when starting analysis: stop the other active analysis mode first.
-- Uploaded video will not play: verify its content URL returns 200/206, check the
-  browser codec support and backend logs, and try MP4/H.264. A failed AI job does
-  not itself prevent playback of a readable source.
-- Missing overlay after seeking: AI may not have reached that position, its
-  nearest result may be more than one second old, or timeline data was evicted.
-- Video Q&A cannot generate an answer: set `GEMINI_API_KEY` and restart the backend.
-- Port already in use: change `BACKEND_PORT` or `FRONTEND_PORT` in the root `.env`.
+If you use this project in a demo, course, or publication, please credit the E01 team and [send us a message on GitHub](https://github.com/haituan123/AI_Surveillance_System/issues). Please keep private footage, personal information, and credentials out of public issues.

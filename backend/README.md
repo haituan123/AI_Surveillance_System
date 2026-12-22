@@ -13,7 +13,8 @@ docker compose up --build
 
 This starts the FastAPI backend on `http://localhost:8000` and the Flutter web
 client on `http://localhost:8080`. Runtime database, data, and model files are
-stored in Docker volumes so a fresh clone does not need manual directory setup.
+stored in Docker volumes. The backend downloads missing baseline weights into
+its model volume before it starts listening.
 
 ## Install
 
@@ -295,10 +296,7 @@ flutter analyze
 
 ## AI model loading
 
-Read-only member requests and health checks do not initialize face-detection or
-embedding models. Registration initializes the required AI components lazily
-only after basic request validation succeeds.
-
-InsightFace `buffalo_l` is downloaded by InsightFace the first time a real
-embedding extraction requires it. Unit tests use test doubles and do not
-download this model.
+Local setup and the Docker startup command run `python -m backend.scripts.setup_models`.
+It downloads missing SFace, YOLOv8n, and InsightFace `buffalo_l` face-detector
+weights to their configured paths. The app loads those files for inference on
+first use. Health checks and read-only member requests do not initialize models.
