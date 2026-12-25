@@ -106,12 +106,35 @@ class AnalysisTrackModel {
   final double? similarity;
 }
 
+class LiveZoneViolationModel {
+  const LiveZoneViolationModel({
+    required this.trackId,
+    required this.zoneId,
+    required this.zoneName,
+    required this.alertType,
+  });
+
+  factory LiveZoneViolationModel.fromJson(Map<String, dynamic> json) =>
+      LiveZoneViolationModel(
+        trackId: json['track_id'] as int,
+        zoneId: json['zone_id'] as int,
+        zoneName: json['zone_name'] as String,
+        alertType: json['alert_type'] as String,
+      );
+
+  final int trackId;
+  final int zoneId;
+  final String zoneName;
+  final String alertType;
+}
+
 class LatestAnalysisModel {
   const LatestAnalysisModel({
     required this.frameIndex,
     required this.width,
     required this.height,
     required this.tracks,
+    this.zoneViolations = const [],
   });
 
   factory LatestAnalysisModel.fromJson(Map<String, dynamic> json) =>
@@ -119,6 +142,9 @@ class LatestAnalysisModel {
         frameIndex: json['frame_index'] as int,
         width: json['width'] as int,
         height: json['height'] as int,
+        zoneViolations: (json['zone_violations'] as List<dynamic>? ?? [])
+            .map((item) => LiveZoneViolationModel.fromJson(item as Map<String, dynamic>))
+            .toList(),
         tracks: (json['tracks'] as List<dynamic>)
             .map(
               (item) =>
@@ -131,6 +157,7 @@ class LatestAnalysisModel {
   final int width;
   final int height;
   final List<AnalysisTrackModel> tracks;
+  final List<LiveZoneViolationModel> zoneViolations;
 }
 
 class AnalysisBoundingBoxModel {

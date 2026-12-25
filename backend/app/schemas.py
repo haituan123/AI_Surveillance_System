@@ -123,12 +123,20 @@ class AnalysisTrack(BaseModel):
     face_confidence: float | None
 
 
+class LiveZoneViolation(BaseModel):
+    track_id: int
+    zone_id: int
+    zone_name: str
+    alert_type: AlertType
+
+
 class LatestFrameAnalysis(BaseModel):
     frame_index: int
     timestamp_seconds: float
     width: int
     height: int
     tracks: list[AnalysisTrack]
+    zone_violations: list[LiveZoneViolation] = Field(default_factory=list)
 
 
 class VideoAnalysisStatus(BaseModel):

@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 import cv2
 
 from backend.ai.analysis_engine import annotate_frame
-from backend.ai.contracts import FrameAnalysis
+from backend.ai.contracts import ActiveZoneViolation, FrameAnalysis
 from backend.app.config import (
     CAMERA_READ_FAILURE_LIMIT,
     LIVE_QA_ANALYSIS_FPS,
@@ -31,6 +31,7 @@ from backend.services.zone_service import RestrictedZone, ZoneService
 
 
 logger = logging.getLogger(__name__)
+ZONE_REFRESH_INTERVAL_SECONDS = 0.5
 
 
 class SurveillanceError(RuntimeError):
@@ -73,6 +74,7 @@ class SurveillanceStatusSnapshot:
 class LatestAnalysisSnapshot:
     analysis: FrameAnalysis
     member_names: dict[int, str]
+    zone_violations: tuple[ActiveZoneViolation, ...] = ()
 
 
 class LiveSurveillanceManager:
@@ -127,6 +129,7 @@ class LiveSurveillanceManager:
         self._error_message: str | None = None
         self._latest_analysis: FrameAnalysis | None = None
         self._latest_threats: list = []
+        self._latest_zone_violations: tuple[ActiveZoneViolation, ...] = ()
         self._latest_frame_jpeg: bytes | None = None
         self._pending_ai_frame = None
         self._pending_ai_elapsed: float = 0.0
@@ -196,6 +199,7 @@ class LiveSurveillanceManager:
             self._error_message = None
             self._latest_analysis = None
             self._latest_threats = []
+            self._latest_zone_violations = ()
             self._latest_frame_jpeg = None
             self._pending_ai_frame = None
             self._member_names = {}
@@ -267,6 +271,7 @@ class LiveSurveillanceManager:
             return LatestAnalysisSnapshot(
                 analysis=self._latest_analysis,
                 member_names=dict(self._member_names),
+                zone_violations=self._latest_zone_violations,
             )
 
     def latest_frame_jpeg(self) -> bytes | None:
@@ -369,6 +374,7 @@ class LiveSurveillanceManager:
                             )
 
                     last_processed_idx = -1
+                    next_zone_refresh_at = 0.0
                     live_frame_buffer = []
                     from backend.ai.action_detector import ActionVerifier
                     from backend.ai.threat_detector import ThreatAndObjectDetector, ThreatEvent
@@ -398,11 +404,15 @@ class LiveSurveillanceManager:
                             frame_index=pending_idx,
                             timestamp_seconds=pending_elapsed,
                         )
-                        if pending_idx % 15 == 0:
+                        # The AI worker intentionally skips capture frames.
+                        # Refresh by elapsed time rather than exact frame index.
+                        now = time.monotonic()
+                        if now >= next_zone_refresh_at:
                             restricted_zones = ai_zone_service.list_active_restricted_zones(
                                 camera_id
                             )
                             ai_event_recorder.restricted_zones = restricted_zones
+                            next_zone_refresh_at = now + ZONE_REFRESH_INTERVAL_SECONDS
 
                         with self._lock:
                             current_threats = list(self._latest_threats)
@@ -417,6 +427,12 @@ class LiveSurveillanceManager:
                         ok_enc, buf_enc = cv2.imencode(".jpg", annotated_ai)
                         if ok_enc:
                             ai_event_recorder.process(analysis, buf_enc.tobytes())
+                        with self._lock:
+                            self._latest_analysis = analysis
+                            self._member_names = dict(runtime.member_names)
+                            self._latest_zone_violations = (
+                                ai_event_recorder.active_zone_violations() if ok_enc else ()
+                            )
 
                         if (
                             ai_indexer is not None
@@ -512,10 +528,6 @@ class LiveSurveillanceManager:
                                     "Live Q&A indexing failed; surveillance will continue"
                                 )
 
-                        with self._lock:
-                            self._latest_analysis = analysis
-                            self._member_names = dict(runtime.member_names)
-
                     if ai_indexer is not None:
                         try:
                             ai_indexer.flush(live_source_id)
@@ -558,6 +570,7 @@ class LiveSurveillanceManager:
                     cached_analysis = self._latest_analysis
                     cached_threats = list(self._latest_threats)
                     cached_names = dict(self._member_names)
+                    cached_zone_violations = self._latest_zone_violations
 
                 if cached_analysis is not None:
                     display_frame = annotate_frame(
@@ -566,6 +579,7 @@ class LiveSurveillanceManager:
                         member_names=cached_names,
                         restricted_zones=restricted_zones,
                         threat_events=cached_threats,
+                        zone_violations=cached_zone_violations,
                     )
                 else:
                     display_frame = frame
@@ -621,6 +635,7 @@ class LiveSurveillanceManager:
                 self._fps = average_fps
                 self._state = final_state
                 self._error_message = error_message
+                self._latest_zone_violations = ()
 
             try:
                 connection.execute(

@@ -6,6 +6,20 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  test('parses active zone violations in live analysis', () async {
+    final service = SecurityService(
+      client: MockClient((request) async => http.Response(
+        '{"frame_index":10,"width":640,"height":480,"tracks":[],'
+        '"zone_violations":[{"track_id":3,"zone_id":2,'
+        '"zone_name":"Storage","alert_type":"restricted_area"}]}', 200,
+      )),
+      baseUrl: 'http://backend.test',
+    );
+    final latest = await service.latestAnalysis();
+    expect(latest!.zoneViolations.single.zoneName, 'Storage');
+    expect(latest.zoneViolations.single.alertType, 'restricted_area');
+  });
+
   test('parses camera and surveillance contracts', () async {
     final client = MockClient((request) async {
       if (request.url.path == '/cameras') {

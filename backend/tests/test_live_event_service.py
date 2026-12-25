@@ -84,6 +84,7 @@ class LiveEventRecorderTestCase(unittest.TestCase):
             session_id=self.session_id,
             camera_id=self.camera_id,
             snapshots_dir=self.snapshots_dir,
+            live_snapshots_dir=self.snapshots_dir,
             unknown_confirmation_frames=confirmation,
             alert_cooldown_seconds=cooldown,
         )
@@ -114,8 +115,8 @@ class LiveEventRecorderTestCase(unittest.TestCase):
         ).fetchone()
         self.assertEqual(row["status"], "known")
         self.assertEqual(row["member_id"], self.member_id)
-        self.assertIsNone(row["snapshot_path"])
-        self.assertEqual(list(self.snapshots_dir.iterdir()), [])
+        self.assertIsNotNone(row["snapshot_path"])
+        self.assertEqual(len(list(self.snapshots_dir.rglob("*.jpg"))), 1)
 
     def test_unknown_requires_confirmation_and_alerts_once_per_visible_track(self):
         recorder = self.recorder(confirmation=3, cooldown=10)
@@ -146,7 +147,7 @@ class LiveEventRecorderTestCase(unittest.TestCase):
         self.assertEqual(within_cooldown, [])
         self.assertEqual(repeated_after_cooldown, [])
         self.assertEqual(self.counts(), (1, 1))
-        self.assertEqual(len(list(self.snapshots_dir.glob("*.jpg"))), 1)
+        self.assertEqual(len(list(self.snapshots_dir.rglob("*.jpg"))), 1)
 
     def test_unknown_track_can_alert_again_after_it_disappears(self):
         recorder = self.recorder(confirmation=1, cooldown=3)
@@ -195,7 +196,7 @@ class LiveEventRecorderTestCase(unittest.TestCase):
             len({event.snapshot_path for event in events}),
             1,
         )
-        self.assertEqual(len(list(self.snapshots_dir.glob("*.jpg"))), 1)
+        self.assertEqual(len(list(self.snapshots_dir.rglob("*.jpg"))), 1)
 
     def test_database_failure_removes_new_snapshot(self):
         recorder = LiveEventRecorder(
@@ -203,6 +204,7 @@ class LiveEventRecorderTestCase(unittest.TestCase):
             session_id=999,
             camera_id=self.camera_id,
             snapshots_dir=self.snapshots_dir,
+            live_snapshots_dir=self.snapshots_dir,
             unknown_confirmation_frames=1,
         )
 
@@ -212,7 +214,7 @@ class LiveEventRecorderTestCase(unittest.TestCase):
                 b"temporary-snapshot",
             )
 
-        self.assertEqual(list(self.snapshots_dir.iterdir()), [])
+        self.assertEqual(list(self.snapshots_dir.rglob("*.jpg")), [])
         self.assertEqual(self.counts(), (0, 0))
 
     def test_unknown_lingering_in_restricted_zone_creates_alert(self):
@@ -232,6 +234,7 @@ class LiveEventRecorderTestCase(unittest.TestCase):
             session_id=self.session_id,
             camera_id=self.camera_id,
             snapshots_dir=self.snapshots_dir,
+            live_snapshots_dir=self.snapshots_dir,
             unknown_confirmation_frames=1,
             restricted_zones=[zone],
             restricted_zone_dwell_seconds=3,
@@ -252,18 +255,84 @@ class LiveEventRecorderTestCase(unittest.TestCase):
             [event.alert_type.value for event in third],
             ["restricted_area"],
         )
-        self.assertEqual(repeated, [])
+        self.assertEqual([event.alert_type.value for event in repeated], ["loitering"])
         rows = self.connection.execute(
             "SELECT alert_type, message FROM alerts ORDER BY id"
         ).fetchall()
         self.assertEqual(
             [row["alert_type"] for row in rows],
-            ["unknown_person", "restricted_area"],
+            ["unknown_person", "restricted_area", "loitering"],
         )
         self.assertEqual(
             rows[1]["message"],
             "Unknown person entered Storage",
         )
+        self.assertEqual(
+            recorder.process(make_analysis(4, 8.0, inside), b"jpeg-4"), []
+        )
+
+    def zone_recorder(self, *, confirmation=1):
+        zone = RestrictedZone(
+            id=20,
+            camera_id=self.camera_id,
+            name="Storage",
+            points=(ZonePoint(0, 0), ZonePoint(12, 0),
+                    ZonePoint(12, 14), ZonePoint(0, 14)),
+        )
+        recorder = LiveEventRecorder(
+            self.connection,
+            session_id=self.session_id,
+            camera_id=self.camera_id,
+            live_snapshots_dir=self.snapshots_dir,
+            unknown_confirmation_frames=confirmation,
+            restricted_zones=[zone],
+            restricted_zone_dwell_seconds=2,
+        )
+        return recorder, zone
+
+    def test_confirmed_unknown_zone_dwell_survives_missing_face(self):
+        recorder, _ = self.zone_recorder()
+        unknown = make_track()
+        low_quality = make_track(status=DetectionStatus.LOW_QUALITY, similarity=None)
+        recorder.process(make_analysis(0, 0.0, unknown), b"jpeg")
+        self.assertEqual(recorder.active_zone_violations(), ())
+        recorder.process(make_analysis(1, 1.0, low_quality), b"jpeg")
+        entry = recorder.process(make_analysis(2, 2.0, low_quality), b"jpeg")
+        self.assertEqual(recorder.active_zone_violations()[0].alert_type.value, "restricted_area")
+        escalation = recorder.process(make_analysis(3, 3.0, low_quality), b"jpeg")
+        self.assertEqual([event.alert_type.value for event in entry], ["restricted_area"])
+        self.assertEqual([event.alert_type.value for event in escalation], ["loitering"])
+        self.assertEqual(recorder.process(make_analysis(4, 4.0, low_quality), b"jpeg"), [])
+        self.assertEqual(recorder.active_zone_violations()[0].alert_type.value, "loitering")
+        recorder.process(make_analysis(5, 5.0), b"jpeg")
+        self.assertEqual(recorder.active_zone_violations(), ())
+
+    def test_unconfirmed_and_known_tracks_do_not_create_zone_alerts(self):
+        recorder, _ = self.zone_recorder(confirmation=2)
+        low_quality = make_track(status=DetectionStatus.LOW_QUALITY, similarity=None)
+        known = make_track(track_id=2, status=DetectionStatus.KNOWN, member_id=self.member_id)
+        for index in range(5):
+            recorder.process(make_analysis(index, float(index), low_quality, known), b"jpeg")
+        self.assertEqual(self.counts()[1], 0)
+
+    def test_zone_disable_and_reenable_resets_dwell(self):
+        recorder, zone = self.zone_recorder()
+        inside = make_track()
+        recorder.process(make_analysis(0, 0.0, inside), b"jpeg")
+        recorder.restricted_zones = []
+        recorder.process(make_analysis(1, 1.0, inside), b"jpeg")
+        recorder.restricted_zones = [zone]
+        self.assertEqual(recorder.process(make_analysis(2, 3.0, inside), b"jpeg"), [])
+        events = recorder.process(make_analysis(3, 5.0, inside), b"jpeg")
+        self.assertEqual([event.alert_type.value for event in events], ["restricted_area"])
+
+    def test_skipped_frames_still_emit_both_zone_stages(self):
+        recorder, _ = self.zone_recorder()
+        inside = make_track()
+        recorder.process(make_analysis(0, 0.0, inside), b"jpeg")
+        events = recorder.process(make_analysis(9, 3.5, inside), b"jpeg")
+        self.assertEqual([event.alert_type.value for event in events],
+                         ["restricted_area", "loitering"])
 
     def test_restricted_zone_dwell_resets_after_unknown_leaves_zone(self):
         zone = RestrictedZone(
@@ -282,6 +351,7 @@ class LiveEventRecorderTestCase(unittest.TestCase):
             session_id=self.session_id,
             camera_id=self.camera_id,
             snapshots_dir=self.snapshots_dir,
+            live_snapshots_dir=self.snapshots_dir,
             unknown_confirmation_frames=1,
             restricted_zones=[zone],
             restricted_zone_dwell_seconds=3,
@@ -320,6 +390,7 @@ class LiveEventRecorderTestCase(unittest.TestCase):
             session_id=self.session_id,
             camera_id=self.camera_id,
             snapshots_dir=self.snapshots_dir,
+            live_snapshots_dir=self.snapshots_dir,
             unknown_confirmation_frames=1,
             restricted_zones=[zone],
             restricted_zone_dwell_seconds=2,
@@ -364,6 +435,7 @@ class LiveEventRecorderTestCase(unittest.TestCase):
             session_id=self.session_id,
             camera_id=self.camera_id,
             snapshots_dir=self.snapshots_dir,
+            live_snapshots_dir=self.snapshots_dir,
             unknown_confirmation_frames=1,
             restricted_zones=[first_zone, second_zone],
             restricted_zone_dwell_seconds=1,
@@ -417,6 +489,7 @@ class LiveEventRecorderTestCase(unittest.TestCase):
             session_id=self.session_id,
             camera_id=self.camera_id,
             snapshots_dir=self.snapshots_dir,
+            live_snapshots_dir=self.snapshots_dir,
             unknown_confirmation_frames=1,
             restricted_zones=[zone],
             restricted_zone_dwell_seconds=1,

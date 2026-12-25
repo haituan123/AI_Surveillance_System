@@ -4,12 +4,14 @@ import numpy as np
 
 from backend.ai.analysis_engine import FrameAnalysisEngine, annotate_frame
 from backend.ai.contracts import (
+    ActiveZoneViolation,
     BoundingBox,
     FaceObservation,
     TrackedPerson,
 )
 from backend.ai.person_tracker import YoloByteTracker
-from backend.app.models import DetectionStatus
+from backend.app.models import AlertType, DetectionStatus
+from backend.services.zone_service import RestrictedZone, ZonePoint
 
 
 class FakePersonTracker:
@@ -255,6 +257,24 @@ class FrameAnalysisEngineTestCase(unittest.TestCase):
         self.assertFalse(np.shares_memory(self.frame, annotated))
         self.assertGreater(int(annotated.sum()), 0)
         self.assertEqual(int(self.frame.sum()), 0)
+
+    def test_active_zone_violation_changes_zone_border_to_red(self):
+        engine = FrameAnalysisEngine(
+            FakePersonTracker([tracked_person()]),
+            FakeFaceRecognizer([FaceObservation(True, None, 0.1, 0.95)]),
+        )
+        result = engine.analyze_frame(self.frame, frame_index=0, timestamp_seconds=0)
+        zone = RestrictedZone(2, 1, "Door", (
+            ZonePoint(3, 3), ZonePoint(110, 3),
+            ZonePoint(110, 95), ZonePoint(3, 95),
+        ))
+        regular = annotate_frame(self.frame, result, restricted_zones=[zone])
+        alert = annotate_frame(
+            self.frame, result, restricted_zones=[zone],
+            zone_violations=(ActiveZoneViolation(1, 2, "Door", AlertType.RESTRICTED_AREA),),
+        )
+        self.assertEqual(tuple(regular[50, 110]), (0, 255, 255))
+        self.assertEqual(tuple(alert[50, 110]), (0, 0, 255))
 
     def test_yolo_adapter_is_lazy(self):
         tracker = YoloByteTracker(model_path="does-not-load-during-construction.pt")

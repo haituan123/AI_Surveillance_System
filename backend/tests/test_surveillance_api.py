@@ -1,15 +1,17 @@
 import unittest
+from dataclasses import replace
 
 import cv2
 import numpy as np
 from fastapi.testclient import TestClient
 
 from backend.ai.contracts import (
+    ActiveZoneViolation,
     BoundingBox,
     FrameAnalysis,
     TrackAnalysis,
 )
-from backend.app.models import DetectionStatus, LiveSurveillanceState
+from backend.app.models import AlertType, DetectionStatus, LiveSurveillanceState
 from backend.main import create_app
 from backend.routes.surveillance_routes import get_surveillance_manager
 from backend.routes.surveillance_routes import (
@@ -146,6 +148,17 @@ class SurveillanceApiTestCase(unittest.TestCase):
             response.json()["tracks"][0]["member_name"],
             "Known Member",
         )
+
+    def test_latest_analysis_includes_active_zone_violation(self):
+        self.manager.latest = replace(self.manager.latest, zone_violations=(
+            ActiveZoneViolation(2, 9, "Storage", AlertType.RESTRICTED_AREA),
+        ))
+        response = self.client.get("/surveillance/latest")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["zone_violations"], [{
+            "track_id": 2, "zone_id": 9, "zone_name": "Storage",
+            "alert_type": "restricted_area",
+        }])
 
     def test_latest_frame_is_non_cached_jpeg(self):
         response = self.client.get("/surveillance/frame")

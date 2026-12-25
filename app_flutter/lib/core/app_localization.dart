@@ -126,7 +126,7 @@ class AppTranslator {
     'Cancel analysis': 'Hủy phân tích',
     'Clear result': 'Xóa kết quả',
     'No video': 'Không có video',
-    'Last detection': 'Phát hiện gần nhất',
+    'Live detections': 'Phát hiện trực tiếp',
     'No live detection result': 'Chưa có kết quả phát hiện trực tiếp',
     'Start the camera to see recognized and unknown people.':
         'Bật camera để xem người quen và người lạ.',

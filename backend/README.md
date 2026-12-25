@@ -154,9 +154,14 @@ for every processed frame:
   frames before it is logged and creates an alert.
 - Repeated alerts for the same unknown track are limited by a configurable
   cooldown.
-- Unknown restricted-zone lingering alerts are created after the configured
-  dwell time, 5 seconds by default.
-- Low-quality/no-face frames do not create false unknown logs.
+- A confirmed unknown track creates one restricted-area alert after the
+  configured dwell time (5 seconds by default), then one loitering alert after
+  1.5 times that duration, per continuous visit. Registered members are exempt.
+- Zones are refreshed during live processing every half-second, independently
+  of skipped camera frames. Leaving a zone, disappearing, becoming known, or
+  disabling/reconfiguring the zone resets its dwell timer.
+- Low-quality/no-face frames do not establish a new unknown identity, but a
+  previously confirmed unknown track can continue zone monitoring while visible.
 - Confirmed unknown alerts save the annotated frame under
   `backend/data/snapshots/`.
 

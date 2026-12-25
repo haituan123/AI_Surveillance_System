@@ -2,6 +2,7 @@ import cv2
 import numpy as np
 
 from backend.ai.contracts import (
+    ActiveZoneViolation,
     FrameAnalysis,
     PersonTracker,
     TrackAnalysis,
@@ -9,7 +10,7 @@ from backend.ai.contracts import (
 )
 from backend.ai.recognition_buffer import TrackRecognitionBuffer
 from backend.app.config import FACE_MATCH_THRESHOLD, RECOGNITION_BUFFER_SIZE
-from backend.app.models import DetectionStatus
+from backend.app.models import AlertType, DetectionStatus
 from backend.services.zone_service import RestrictedZone
 
 
@@ -116,10 +117,12 @@ def annotate_frame(
     member_names: dict[int, str] | None = None,
     restricted_zones: list[RestrictedZone] | None = None,
     threat_events: list | None = None,
+    zone_violations: tuple[ActiveZoneViolation, ...] = (),
 ) -> np.ndarray:
     annotated = frame_bgr.copy()
     names = member_names or {}
     zones = restricted_zones or []
+    violated_zone_ids = {violation.zone_id for violation in zone_violations}
     colors = {
         DetectionStatus.KNOWN: (60, 180, 75),
         DetectionStatus.UNKNOWN: (40, 40, 220),
@@ -127,6 +130,7 @@ def annotate_frame(
     }
 
     for zone in zones:
+        zone_color = (0, 0, 255) if zone.id in violated_zone_ids else (0, 255, 255)
         points = np.array(
             [[point.x, point.y] for point in zone.points],
             dtype=np.int32,
@@ -135,7 +139,7 @@ def annotate_frame(
             annotated,
             [points],
             isClosed=True,
-            color=(0, 255, 255),
+            color=zone_color,
             thickness=2,
         )
         label_position = tuple(points.min(axis=0))
@@ -145,7 +149,7 @@ def annotate_frame(
             (int(label_position[0]), max(20, int(label_position[1]) - 8)),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.55,
-            (0, 255, 255),
+            zone_color,
             2,
             cv2.LINE_AA,
         )
@@ -154,7 +158,8 @@ def annotate_frame(
 
     for track in analysis.tracks:
         box = track.bounding_box
-        color = colors[track.status]
+        violations = [v for v in zone_violations if v.track_id == track.track_id]
+        color = (0, 0, 255) if violations else colors[track.status]
         cv2.rectangle(annotated, (box.x1, box.y1), (box.x2, box.y2), color, 2)
 
         if track.status is DetectionStatus.KNOWN and track.member_id is not None:
@@ -180,6 +185,14 @@ def annotate_frame(
             2,
             cv2.LINE_AA,
         )
+        if violations:
+            label = ("LOITERING" if any(v.alert_type is AlertType.LOITERING
+                                      for v in violations) else "RESTRICTED AREA")
+            cv2.putText(
+                annotated, label,
+                (box.x1, min(analysis.height - 4, box.y1 + 20)),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2, cv2.LINE_AA,
+            )
 
     for threat in threat_events or ():
         box = getattr(threat, "bounding_box", None)

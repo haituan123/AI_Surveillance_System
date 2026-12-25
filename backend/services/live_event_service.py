@@ -9,7 +9,7 @@ from uuid import uuid4
 import cv2
 import numpy as np
 
-from backend.ai.contracts import FrameAnalysis, TrackAnalysis
+from backend.ai.contracts import ActiveZoneViolation, FrameAnalysis, TrackAnalysis
 from backend.ai.threat_detector import ThreatAndObjectDetector
 from backend.app.config import (
     ALERT_COOLDOWN_SECONDS,
@@ -102,8 +102,9 @@ def delete_camera_snapshots(
 @dataclass
 class _ZoneDwellState:
     entered_at: float
-    last_alert_at: float | None = None
-    alert_recorded: bool = False
+    zone: RestrictedZone
+    restricted_alert_recorded: bool = False
+    loitering_alert_recorded: bool = False
 
 
 @dataclass
@@ -199,6 +200,7 @@ class LiveEventRecorder:
         for track_id, state in self._track_states.items():
             if track_id not in visible_track_ids:
                 state.zone_dwell = None
+                state.unknown_streak = 0
 
         for track in analysis.tracks:
             state = self._track_states.setdefault(
@@ -223,16 +225,9 @@ class LiveEventRecorder:
                 if state.unknown_streak < self.unknown_confirmation_frames:
                     state.zone_dwell = None
                     continue
-                if state.unknown_alert_recorded:
-                    self._collect_restricted_zone_alerts(
-                        analysis,
-                        track,
-                        state,
-                        pending_logs,
-                        pending_alerts,
-                    )
-                    continue
-                if self._unknown_alert_due(state, analysis.timestamp_seconds):
+                if not state.unknown_alert_recorded and self._unknown_alert_due(
+                    state, analysis.timestamp_seconds
+                ):
                     pending_logs.append(track)
                     pending_alerts.append(
                         (
@@ -241,6 +236,10 @@ class LiveEventRecorder:
                             "Unknown person detected",
                         )
                     )
+            # A previously confirmed unknown track remains eligible for zone
+            # monitoring even when its face is temporarily unavailable. A
+            # low-quality track alone is not sufficient to establish identity.
+            if state.unknown_streak >= self.unknown_confirmation_frames:
                 self._collect_restricted_zone_alerts(
                     analysis,
                     track,
@@ -355,6 +354,27 @@ class LiveEventRecorder:
                 state.unknown_alert_recorded = True
         return persisted_alerts
 
+    def active_zone_violations(self) -> tuple[ActiveZoneViolation, ...]:
+        """Current confirmed violations, not just newly persisted alerts."""
+        zones = {zone.id: zone for zone in self.restricted_zones
+                 if zone.is_active and zone.camera_id == self.camera_id}
+        violations = []
+        for track_id, state in self._track_states.items():
+            for zone_id, dwell in (state.zone_dwell or {}).items():
+                zone = zones.get(zone_id)
+                if zone is None or zone.points != dwell.zone.points:
+                    continue
+                if not dwell.restricted_alert_recorded:
+                    continue
+                violations.append(ActiveZoneViolation(
+                    track_id=track_id,
+                    zone_id=zone_id,
+                    zone_name=zone.name,
+                    alert_type=(AlertType.LOITERING if dwell.loitering_alert_recorded
+                                else AlertType.RESTRICTED_AREA),
+                ))
+        return tuple(violations)
+
     def _insert_detection_log(
         self,
         track: TrackAnalysis,
@@ -408,54 +428,46 @@ class LiveEventRecorder:
         pending_alerts: list[tuple[TrackAnalysis, AlertType, str]],
     ) -> None:
         if not self.restricted_zones:
+            state.zone_dwell = None
             return
 
         state.zone_dwell = state.zone_dwell or {}
         timestamp = analysis.timestamp_seconds
         active_zone_ids: set[int] = set()
         for zone in self.restricted_zones:
+            if not zone.is_active or zone.camera_id != self.camera_id:
+                continue
             if not self._track_overlaps_zone(track, zone):
                 continue
             active_zone_ids.add(zone.id)
-            dwell = state.zone_dwell.setdefault(
-                zone.id,
-                _ZoneDwellState(entered_at=timestamp),
-            )
+            dwell = state.zone_dwell.get(zone.id)
+            if dwell is None or dwell.zone.points != zone.points:
+                dwell = _ZoneDwellState(entered_at=timestamp, zone=zone)
+                state.zone_dwell[zone.id] = dwell
             dwell_time = timestamp - dwell.entered_at
             if dwell_time < self.restricted_zone_dwell_seconds:
                 continue
-            if dwell.alert_recorded:
-                continue
+            # Each stage is emitted once per continuous visit. A loitering
+            # escalation is a different event, not a repeated entry alert.
+            if not dwell.restricted_alert_recorded:
+                if track not in pending_logs:
+                    pending_logs.append(track)
+                pending_alerts.append((
+                    track, AlertType.RESTRICTED_AREA,
+                    f"Unknown person entered {zone.name}",
+                ))
+                dwell.restricted_alert_recorded = True
             if (
-                dwell.last_alert_at is not None
-                and timestamp - dwell.last_alert_at
-                < self.restricted_zone_alert_cooldown_seconds
+                not dwell.loitering_alert_recorded
+                and dwell_time >= self.restricted_zone_dwell_seconds * 1.5
             ):
-                continue
-            if track not in pending_logs:
-                pending_logs.append(track)
-            alert_type = (
-                AlertType.LOITERING
-                if dwell_time >= self.restricted_zone_dwell_seconds * 1.5
-                else AlertType.RESTRICTED_AREA
-            )
-            if alert_type is AlertType.LOITERING:
-                msg = (
-                    f"Phát hiện người lảng vảng tại {zone.name} "
-                    f"({dwell_time:.1f}s)"
-                )
-            else:
-                msg = f"Unknown person entered {zone.name}"
-
-            pending_alerts.append(
-                (
-                    track,
-                    alert_type,
-                    msg,
-                )
-            )
-            dwell.last_alert_at = timestamp
-            dwell.alert_recorded = True
+                if track not in pending_logs:
+                    pending_logs.append(track)
+                pending_alerts.append((
+                    track, AlertType.LOITERING,
+                    f"Phát hiện người lảng vảng tại {zone.name} ({dwell_time:.1f}s)",
+                ))
+                dwell.loitering_alert_recorded = True
 
         for zone_id in list(state.zone_dwell):
             if zone_id not in active_zone_ids:

@@ -91,6 +91,7 @@ def get_latest_analysis(
         "timestamp_seconds": analysis.timestamp_seconds,
         "width": analysis.width,
         "height": analysis.height,
+        "zone_violations": latest.zone_violations,
         "tracks": [
             {
                 "track_id": track.track_id,

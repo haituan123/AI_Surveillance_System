@@ -14,6 +14,8 @@ from backend.ai.contracts import (
 from backend.app.database import create_schema
 from backend.app.models import DetectionStatus, LiveSurveillanceState
 from backend.services.gallery_service import AnalysisRuntime
+from backend.services.live_event_service import LiveEventRecorder
+from backend.services.zone_service import ZoneService
 from backend.services.surveillance_manager import (
     LiveSurveillanceManager,
     SurveillanceAlreadyRunningError,
@@ -158,7 +160,8 @@ class LiveSurveillanceManagerTestCase(unittest.TestCase):
 
     def test_start_process_stop_and_persist_known_state_once(self):
         started = self.manager.start(self.camera_id)
-        self.wait_for(lambda: self.manager.status().frames_processed >= 2)
+        self.wait_for(lambda: self.manager.status().frames_processed >= 2
+                      and self.manager.latest_analysis() is not None)
 
         latest = self.manager.latest_analysis()
         frame = self.manager.latest_frame_jpeg()
@@ -198,6 +201,34 @@ class LiveSurveillanceManagerTestCase(unittest.TestCase):
         self.assertGreater(session["average_fps"], 0)
         self.assertEqual(log_count, 1)
         self.assertEqual(alert_count, 0)
+
+    def test_live_zone_changes_reach_event_recorder(self):
+        recorders = []
+
+        def recorder_factory(connection, session_id, camera_id, zones, camera_name):
+            recorder = LiveEventRecorder(
+                connection, session_id=session_id, camera_id=camera_id,
+                restricted_zones=zones, camera_name=camera_name,
+                live_snapshots_dir=Path(self.temporary_directory.name) / "snapshots",
+            )
+            recorders.append(recorder)
+            return recorder
+
+        self.manager.event_recorder_factory = recorder_factory
+        self.manager.start(self.camera_id)
+        self.wait_for(lambda: len(recorders) == 2 and self.manager.latest_analysis() is not None)
+        connection = self.connection_factory()
+        self.addCleanup(connection.close)
+        service = ZoneService(connection)
+        zone = service.create_zone(
+            camera_id=self.camera_id, name="Door",
+            points=[{"x": 1, "y": 1}, {"x": 15, "y": 1},
+                    {"x": 15, "y": 15}, {"x": 1, "y": 15}],
+        )
+        self.wait_for(lambda: any(z.id == zone["id"] for z in recorders[-1].restricted_zones), timeout=3)
+        service.update_zone(zone["id"], {"is_active": False})
+        self.wait_for(lambda: not recorders[-1].restricted_zones, timeout=3)
+        self.manager.stop()
 
     def test_live_frames_are_sampled_for_qna_with_session_scope(self):
         indexer = FakeFrameIndexer()

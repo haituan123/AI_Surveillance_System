@@ -3,7 +3,7 @@ from typing import Protocol
 
 import numpy as np
 
-from backend.app.models import DetectionStatus
+from backend.app.models import AlertType, DetectionStatus
 
 
 @dataclass(frozen=True)
@@ -59,6 +59,14 @@ class FrameAnalysis:
     width: int
     height: int
     tracks: tuple[TrackAnalysis, ...]
+
+
+@dataclass(frozen=True)
+class ActiveZoneViolation:
+    track_id: int
+    zone_id: int
+    zone_name: str
+    alert_type: AlertType
 
 
 class PersonTracker(Protocol):

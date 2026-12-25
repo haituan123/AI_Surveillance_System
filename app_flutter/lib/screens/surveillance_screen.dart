@@ -1120,6 +1120,7 @@ class _LiveDetectionSummary extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final tracks = latest?.tracks ?? const <AnalysisTrackModel>[];
+    final violations = latest?.zoneViolations ?? const <LiveZoneViolationModel>[];
     final unknownLabels = _LiveUnknownPersonLabels(tracks);
     return Card(
       child: Padding(
@@ -1128,7 +1129,7 @@ class _LiveDetectionSummary extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Text(
-              'Last detection',
+              'Live detections',
               style: Theme.of(context).textTheme.titleMedium?.copyWith(
                 fontWeight: FontWeight.w900,
                 color: AppColors.text,
@@ -1148,6 +1149,9 @@ class _LiveDetectionSummary extends StatelessWidget {
                 (detection) => _DetectionTile(
                   detection,
                   title: unknownLabels.labelForDetection(detection),
+                  violations: violations
+                      .where((violation) => violation.trackId == detection.trackId)
+                      .toList(),
                 ),
               ),
           ],
@@ -1559,29 +1563,40 @@ String _format(int index) =>
     'Unknown Person ${index.toString().padLeft(2, '0')}';
 
 class _DetectionTile extends StatelessWidget {
-  const _DetectionTile(this.detection, {required this.title});
+  const _DetectionTile(this.detection, {required this.title, this.violations = const []});
 
   final AnalysisTrackModel detection;
   final String title;
+  final List<LiveZoneViolationModel> violations;
 
   @override
   Widget build(BuildContext context) {
+    final hasViolation = violations.isNotEmpty;
+    final isLoitering = violations.any((violation) => violation.alertType == 'loitering');
+    final zoneNames = violations.map((violation) => violation.zoneName).toSet().join(', ');
     return Padding(
       padding: const EdgeInsets.only(bottom: AppSpacing.sm),
       child: ListTile(
         contentPadding: EdgeInsets.zero,
         leading: Icon(
-          detection.status == 'known'
+          hasViolation
+              ? Icons.warning_amber_rounded
+              : detection.status == 'known'
               ? Icons.verified_user
               : Icons.person_search,
+          color: hasViolation ? AppColors.danger : null,
         ),
-        title: Text(title),
+        title: Text(hasViolation ? '$title lingering around $zoneNames' : title),
         subtitle: Text(
           '${((detection.similarity ?? detection.personConfidence) * 100).toStringAsFixed(1)}%',
         ),
         trailing: StatusBadge(
-          label: detection.status,
-          tone: detection.status == 'known'
+          label: hasViolation
+              ? (isLoitering ? 'Loitering' : 'Restricted area')
+              : detection.status,
+          tone: hasViolation
+              ? StatusBadgeTone.danger
+              : detection.status == 'known'
               ? StatusBadgeTone.success
               : StatusBadgeTone.warning,
         ),
